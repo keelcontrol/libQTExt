@@ -6,10 +6,12 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QCursor>
 #include <QKeyEvent>
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QSignalSpy>
+#include <QStack>
 #include <qwt_plot_curve.h>
 #include <qwt_scale_draw.h>
 #include <qwt_scale_map.h>
@@ -636,6 +638,162 @@ TEST_F(QwtCurveScalingTest, DestroyingXAxisZoomerInsideScalesChangedDuringStackN
                 EXPECT_NEAR(navX.minValue(), 20.0, 1e-6);
                 EXPECT_NEAR(navX.maxValue(), 80.0, 1e-6);
             }
+        }
+    }
+}
+
+TEST_F(QwtCurveScalingTest, DestroyingXAxisZoomerViaPublicSetZoomStackAndMoveByIsSafe) {
+    // Round 4 LQ-R4-01: Unwrapped public non-virtual QwtPlotZoomer methods (setZoomStack on
+    // derived or base pointer, moveBy, and setZoomBase(QRectF)) must never replot synchronously
+    // inside rescale() while Qwt base frames still access m_data after rescale() returns.
+    enum class PublicEntry { DerivedSetZoomStack, BaseSetZoomStack, MoveBy, SetZoomBaseRect };
+    for (bool autoReplot : {false, true}) {
+        for (PublicEntry entry : {PublicEntry::DerivedSetZoomStack, PublicEntry::BaseSetZoomStack,
+                                  PublicEntry::MoveBy, PublicEntry::SetZoomBaseRect}) {
+            xQwtPlot plot;
+            plot.setAutoReplot(false);
+            plot.resize(640, 320);
+            plot.setAxisScale(QwtAxis::XBottom, 0.0, 100.0);
+            plot.setAxisScale(QwtAxis::YLeft, 0.0, 100.0);
+            attachLineCurve(&plot, QwtAxis::YLeft, 10.0, 90.0);
+
+            QPointer<XAxisOnlyZoomer> zoomer = new XAxisOnlyZoomer(plot.canvas());
+            zoomer->setXBoundHandles(true);
+            plot.show();
+            plot.replot();
+            zoomer->setZoomBase(false);
+            if (entry == PublicEntry::MoveBy) {
+                zoomer->zoom(QRectF(20.0, 0.0, 30.0, 100.0));
+            }
+            QApplication::processEvents();
+
+            QPointer<QWidget> xHandles = findHandleWidget(&plot, QwtAxis::XBottom);
+            ASSERT_NE(xHandles.data(), nullptr);
+
+            plot.setAutoReplot(autoReplot);
+
+            int scalesCount = 0;
+            QObject::connect(&plot, &xQwtPlot::scalesChanged, &plot, [&]() {
+                ++scalesCount;
+                if (zoomer) {
+                    delete zoomer.data();
+                }
+            });
+
+            if (entry == PublicEntry::DerivedSetZoomStack || entry == PublicEntry::BaseSetZoomStack) {
+                QStack<QRectF> stack;
+                stack.push(QRectF(0.0, 0.0, 100.0, 100.0));
+                stack.push(QRectF(25.0, 0.0, 45.0, 100.0));
+                if (entry == PublicEntry::DerivedSetZoomStack) {
+                    zoomer->setZoomStack(stack, 1);
+                } else {
+                    static_cast<QwtPlotZoomer*>(zoomer.data())->setZoomStack(stack, 1);
+                }
+                // Axes are updated synchronously even though replot() is deferred past base unwind.
+                EXPECT_NEAR(plot.axisInterval(QwtAxis::XBottom).minValue(), 25.0, 1e-6);
+                EXPECT_NEAR(plot.axisInterval(QwtAxis::XBottom).maxValue(), 70.0, 1e-6);
+            } else if (entry == PublicEntry::MoveBy) {
+                zoomer->moveBy(15.0, 0.0);
+                EXPECT_NEAR(plot.axisInterval(QwtAxis::XBottom).minValue(), 35.0, 1e-6);
+                EXPECT_NEAR(plot.axisInterval(QwtAxis::XBottom).maxValue(), 65.0, 1e-6);
+            } else {
+                // Force current axis scale to differ from base so setZoomBase(QRectF) triggers rescale().
+                plot.setAutoReplot(false);
+                plot.setAxisScale(QwtAxis::XBottom, 10.0, 50.0);
+                plot.updateAxes();
+                plot.setAutoReplot(autoReplot);
+                // Re-anchor with a distinct base rect: scaleRect() != zoomRect() -> rescale().
+                zoomer->setZoomBase(QRectF(0.0, 0.0, 100.0, 100.0));
+            }
+
+            // Drive the queued replot -> triggers scalesChanged() and deletes zoomer safely!
+            QApplication::processEvents();
+
+            if (entry != PublicEntry::SetZoomBaseRect) {
+                EXPECT_TRUE(zoomer.isNull());
+                EXPECT_EQ(scalesCount, 1);
+                EXPECT_EQ(findHandleWidget(&plot, QwtAxis::XBottom), nullptr);
+                EXPECT_TRUE(xHandles.isNull());
+            } else {
+                // Whether or not setZoomBase(QRectF) needed a replot, no crash and clean state!
+                EXPECT_LE(scalesCount, 1);
+                if (zoomer) {
+                    delete zoomer.data();
+                    QApplication::processEvents();
+                }
+            }
+            EXPECT_EQ(plot.autoReplot(), autoReplot);
+        }
+    }
+}
+
+TEST_F(QwtCurveScalingTest, KeyboardSelectionOrdersScalesChangedBeforeXAxisZoomedAndSkipsWhenDestroyed) {
+    // Round 4 LQ-R4-02: Completing a rubber-band selection via Key_Return runs end() inside
+    // eventFilter(KeyPress)'s outer ZoomReplotDeferScope. The outermost flush must:
+    //  (a) Surviving zoomer: emit scalesChanged BEFORE xAxisZoomed, each strictly once;
+    //  (b) Destroying zoomer inside scalesChanged: emit scalesChanged once and SKIP xAxisZoomed!
+    for (bool destroyInScalesChanged : {false, true}) {
+        xQwtPlot plot;
+        plot.setAutoReplot(false);
+        plot.resize(640, 320);
+        plot.setAxisScale(QwtAxis::XBottom, 0.0, 100.0);
+        plot.setAxisScale(QwtAxis::YLeft, 0.0, 100.0);
+        attachLineCurve(&plot, QwtAxis::YLeft, 10.0, 90.0);
+
+        QPointer<XAxisOnlyZoomer> zoomer = new XAxisOnlyZoomer(plot.canvas());
+        zoomer->setXBoundHandles(true);
+        plot.show();
+        plot.replot();
+        zoomer->setZoomBase(false);
+        QApplication::processEvents();
+
+        QPointer<QWidget> xHandles = findHandleWidget(&plot, QwtAxis::XBottom);
+        ASSERT_NE(xHandles.data(), nullptr);
+
+        QStringList order;
+        int scalesCount = 0;
+        int xAxisZoomedCount = 0;
+        QObject::connect(&plot, &xQwtPlot::scalesChanged, &plot, [&]() {
+            ++scalesCount;
+            order.append(QStringLiteral("scalesChanged"));
+            if (destroyInScalesChanged && zoomer) {
+                delete zoomer.data();
+            }
+        });
+        QObject::connect(zoomer, &XAxisOnlyZoomer::xAxisZoomed, &plot, [&](const QRectF&) {
+            ++xAxisZoomedCount;
+            order.append(QStringLiteral("xAxisZoomed"));
+        });
+
+        QWidget* canvas = plot.canvas();
+        const QPointF p0(canvas->width() * 0.20, canvas->height() * 0.50);
+        const QPointF p1(canvas->width() * 0.70, canvas->height() * 0.50);
+        // Start selection with Key_Return at p0 (setting cursor pos for offscreen), move to p1,
+        // and finish selection via Key_Return so eventFilter(KeyPress) wraps end(true)!
+        QCursor::setPos(canvas->mapToGlobal(p0.toPoint()));
+        QKeyEvent retBegin(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &retBegin);
+        QMouseEvent moveEv(QEvent::MouseMove, p1, canvas->mapToGlobal(p1),
+                           Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &moveEv);
+        QKeyEvent retEnd(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &retEnd);
+        QApplication::processEvents();
+
+        EXPECT_EQ(scalesCount, 1);
+        const QwtInterval zoomedX = plot.axisInterval(QwtAxis::XBottom).normalized();
+        EXPECT_LT(zoomedX.width(), 95.0);
+
+        if (destroyInScalesChanged) {
+            EXPECT_TRUE(zoomer.isNull());
+            EXPECT_EQ(xAxisZoomedCount, 0) << "xAxisZoomed must NOT fire when scalesChanged destroyed zoomer";
+            EXPECT_EQ(order, QStringList({QStringLiteral("scalesChanged")}));
+            EXPECT_EQ(findHandleWidget(&plot, QwtAxis::XBottom), nullptr);
+            EXPECT_TRUE(xHandles.isNull());
+        } else {
+            EXPECT_FALSE(zoomer.isNull());
+            EXPECT_EQ(xAxisZoomedCount, 1);
+            EXPECT_EQ(order, QStringList({QStringLiteral("scalesChanged"), QStringLiteral("xAxisZoomed")}));
         }
     }
 }

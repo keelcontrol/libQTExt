@@ -65,9 +65,36 @@ class AutoReplotGuard {
     bool m_restored = false;
 };
 
+constexpr const char kQueuedZoomReplotProp[] = "_xQwtZoomerQueuedReplot";
+
+void clearQueuedPlotReplot(QwtPlot* plt) {
+    if (plt && plt->property(kQueuedZoomReplotProp).toBool()) {
+        plt->setProperty(kQueuedZoomReplotProp, false);
+    }
+}
+
+// 当缩放经由未包装的 Qwt 基类公开非虚入口（如 setZoomStack / setZoomBase(QRectF) / moveTo / moveBy）
+// 进入 XAxisOnlyZoomer::rescale() 时，将 replot() 去重排队到事件循环，确保所有非虚 Qwt 基类栈帧
+// 完全退栈后再触发 scalesChanged()，消除基类继续访问 m_data 引发的 UAF（LQ-R4-01）。
+void scheduleDeferredPlotReplot(QwtPlot* plt) {
+    if (!plt) return;
+    if (plt->property(kQueuedZoomReplotProp).toBool()) return;
+    plt->setProperty(kQueuedZoomReplotProp, true);
+    QPointer<QwtPlot> pltGuard(plt);
+    QMetaObject::invokeMethod(
+        plt,
+        [pltGuard]() {
+            if (!pltGuard || !pltGuard->property(kQueuedZoomReplotProp).toBool()) return;
+            pltGuard->setProperty(kQueuedZoomReplotProp, false);
+            pltGuard->replot();
+        },
+        Qt::QueuedConnection);
+}
+
 // 在 XAxisOnlyZoomer 执行 QwtPlotZoomer::zoom() / end() / KeyPress 基类路径期间暂存 rescale() 的
-// replot()，待 Qwt 基类全部退栈（不再读取 m_data->zoomStack 或对 this 发 zoomed()）后再执行单次同步
-// plt->replot()，彻底消除 scalesChanged() 同步销毁 XAxisOnlyZoomer 触发的基类 UAF。
+// replot() 以及待发 xAxisZoomed() 通知，待最外层基类全部退栈后再按严格顺序执行：
+//   (1) 单次同步 plt->replot()（触发 scalesChanged()）；
+//   (2) 检查 QPointer<XAxisOnlyZoomer> 仍存活后才发出 xAxisZoomed()（LQ-R3-01 / LQ-R4-02）。
 class ZoomReplotDeferScope {
   public:
     explicit ZoomReplotDeferScope(XAxisOnlyZoomer* zoomer)
@@ -75,6 +102,8 @@ class ZoomReplotDeferScope {
         s_top = this;
     }
     ~ZoomReplotDeferScope() { flush(); }
+
+    void requestXAxisZoomed() { m_pendingXAxisZoomed = true; }
 
     bool flush() {
         if (m_flushed) return !m_zoomer.isNull();
@@ -89,16 +118,26 @@ class ZoomReplotDeferScope {
                 }
             }
         }
-        if (m_pendingPlot) {
-            if (ZoomReplotDeferScope* outer = findActiveFor(m_zoomer.data())) {
+        if (ZoomReplotDeferScope* outer = findActiveFor(m_zoomer.data())) {
+            if (m_pendingPlot) {
                 outer->m_pendingPlot = m_pendingPlot;
-            } else {
-                QPointer<QwtPlot> plt = m_pendingPlot;
-                m_pendingPlot = nullptr;
-                if (plt) {
-                    plt->replot();
-                }
             }
+            if (m_pendingXAxisZoomed) {
+                outer->m_pendingXAxisZoomed = true;
+            }
+            return !m_zoomer.isNull();
+        }
+        if (m_pendingPlot) {
+            QPointer<QwtPlot> plt = m_pendingPlot;
+            m_pendingPlot = nullptr;
+            if (plt) {
+                clearQueuedPlotReplot(plt);
+                plt->replot();
+            }
+        }
+        if (m_pendingXAxisZoomed && m_zoomer) {
+            m_pendingXAxisZoomed = false;
+            emit m_zoomer->xAxisZoomed(m_zoomer->zoomRect());
         }
         return !m_zoomer.isNull();
     }
@@ -126,6 +165,7 @@ class ZoomReplotDeferScope {
     QPointer<XAxisOnlyZoomer> m_zoomer;
     QPointer<QwtPlot> m_pendingPlot;
     ZoomReplotDeferScope* m_prev = nullptr;
+    bool m_pendingXAxisZoomed = false;
     bool m_flushed = false;
     static inline ZoomReplotDeferScope* s_top = nullptr;
 };
@@ -470,6 +510,7 @@ void XAxisOnlyZoomer::resetToFullView() {
         setZoomBase(false);
         if (!self || !plt) return;
     }
+    clearQueuedPlotReplot(plt);
     plt->replot();
     if (!self) return;
     emit resetRequested();
@@ -628,20 +669,15 @@ void XAxisOnlyZoomer::zoom(int offset) {
 
 // Override end to emit our custom signal
 bool XAxisOnlyZoomer::end(bool ok) {
-    QPointer<XAxisOnlyZoomer> self(this);
     // 打开了恢复全图时: 在缩放起点上开始新的放大, 先把起点更新成当前视图。起点是构造时记下的,
     // 那时曲线往往还没画, 不更新的话中键后退 / 加减号会退到 Qwt 的默认范围。
     if (m_resetTriggers.toInt() != 0 && ok && zoomRectIndex() == 0) setZoomBase(false);
-    bool result = false;
-    {
-        ZoomReplotDeferScope defer(this);
-        result = QwtPlotZoomer::end(ok);
-        if (!defer.flush()) return result;
-    }
-    if (!self) return result;
+    ZoomReplotDeferScope defer(this);
+    const bool result = QwtPlotZoomer::end(ok);
     if (ok && result) {
-        emit xAxisZoomed(zoomRect());
+        defer.requestXAxisZoomed();
     }
+    defer.flush();
     return result;
 }
 
@@ -698,7 +734,10 @@ void XAxisOnlyZoomer::rescale() {
 
     if (needReplot && plt) {
         if (!ZoomReplotDeferScope::deferReplotIfActive(this, plt)) {
-            plt->replot();
+            // Entered via an unwrapped non-virtual QwtPlotZoomer public method (e.g. setZoomStack,
+            // setZoomBase(QRectF), moveTo, moveBy): queue replot() so base frames unwind before
+            // scalesChanged() runs (LQ-R4-01).
+            scheduleDeferredPlotReplot(plt);
         }
     }
 }
