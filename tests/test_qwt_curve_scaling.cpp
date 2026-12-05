@@ -254,3 +254,124 @@ TEST_F(QwtCurveScalingTest, DoubleClickAndResetYBoundsEmitResetAndRightAxisHandl
     QApplication::sendEvent(handles, &release);
     EXPECT_EQ(editedSpy.count(), 0);
 }
+
+TEST_F(QwtCurveScalingTest, DestroyingScalerInsideYBoundsEditedRetiresHandleSafely) {
+    xQwtPlot plot;
+    plot.setAutoReplot(false);
+    plot.resize(640, 320);
+    plot.setAxisScale(QwtAxis::XBottom, 0.0, 100.0);
+    plot.setAxisScale(QwtAxis::YLeft, 0.0, 100.0);
+    attachLineCurve(&plot, QwtAxis::YLeft, 10.0, 90.0);
+
+    QPointer<xQwtCurveScaling> scaling = new xQwtCurveScaling(&plot, QwtAxis::YLeft);
+    scaling->setModeSwitchVisible(false);
+    scaling->setYBoundHandles(true);
+    plot.show();
+    plot.replot();
+    QApplication::processEvents();
+
+    QPointer<QWidget> handles = findHandleWidget(&plot, QwtAxis::YLeft);
+    ASSERT_NE(handles.data(), nullptr);
+
+    int editedCount = 0;
+    QObject::connect(scaling, &xQwtCurveScaling::yBoundsEdited, &plot,
+                     [&](double, double) {
+                         ++editedCount;
+                         delete scaling.data();
+                     });
+
+    const QwtScaleWidget* leftAxis = plot.axisWidget(QwtAxis::YLeft);
+    const double upperY = leftAxis->scaleDraw()->scaleMap().transform(100.0);
+    const QPointF p0(handles->width() * 0.5, upperY);
+    const QPointF p1(handles->width() * 0.5, upperY + 35.0);
+    sendDrag(handles, p0, p1, p1);
+
+    EXPECT_EQ(editedCount, 1);
+    EXPECT_TRUE(scaling.isNull());
+    // Handle must be retired & detached from the axis widget immediately (not left visible on axis).
+    EXPECT_EQ(findHandleWidget(&plot, QwtAxis::YLeft), nullptr);
+
+    // Subsequent resize/mouse events on the surviving plot/axis must not touch destroyed scaler.
+    plot.resize(700, 360);
+    QApplication::processEvents();
+    EXPECT_TRUE(handles.isNull());
+    EXPECT_EQ(findHandleWidget(&plot, QwtAxis::YLeft), nullptr);
+}
+
+TEST_F(QwtCurveScalingTest, DestroyingScalerInsideScalesChangedDuringResetSkipsYBoundsReset) {
+    for (bool viaDoubleClick : {true, false}) {
+        xQwtPlot plot;
+        plot.setAutoReplot(false);
+        plot.resize(640, 320);
+        plot.setAxisScale(QwtAxis::XBottom, 0.0, 100.0);
+        plot.setAxisScale(QwtAxis::YLeft, 0.0, 100.0);
+        attachLineCurve(&plot, QwtAxis::YLeft, 10.0, 90.0);
+
+        QPointer<xQwtCurveScaling> scaling = new xQwtCurveScaling(&plot, QwtAxis::YLeft);
+        scaling->setModeSwitchVisible(false);
+        scaling->setYBoundHandles(true);
+        plot.show();
+        plot.replot();
+        QApplication::processEvents();
+
+        scaling->setYBounds(20.0, 80.0);
+        QApplication::processEvents();
+
+        QPointer<QWidget> handles = findHandleWidget(&plot, QwtAxis::YLeft);
+        ASSERT_NE(handles.data(), nullptr);
+
+        int resetCount = 0;
+        QObject::connect(scaling, &xQwtCurveScaling::yBoundsReset, &plot, [&]() { ++resetCount; });
+        bool armed = true;
+        QObject::connect(&plot, &xQwtPlot::scalesChanged, &plot, [&]() {
+            if (armed && scaling) {
+                armed = false;
+                delete scaling.data();
+            }
+        });
+
+        if (viaDoubleClick) {
+            const QwtScaleWidget* leftAxis = plot.axisWidget(QwtAxis::YLeft);
+            const double upperY = leftAxis->scaleDraw()->scaleMap().transform(80.0);
+            const QPointF pt(handles->width() * 0.5, upperY);
+            QMouseEvent dbl(QEvent::MouseButtonDblClick, pt, handles->mapToGlobal(pt),
+                            Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(handles, &dbl);
+        } else {
+            scaling->resetYBounds();
+        }
+
+        EXPECT_TRUE(scaling.isNull());
+        EXPECT_EQ(resetCount, 0) << "yBoundsReset must NOT emit after scaler was destroyed in scalesChanged";
+        EXPECT_EQ(findHandleWidget(&plot, QwtAxis::YLeft), nullptr);
+        QApplication::processEvents();
+        EXPECT_TRUE(handles.isNull());
+    }
+}
+
+TEST_F(QwtCurveScalingTest, DestroyingScalerDirectlyBeforePlotRetiresHandlesWithoutDoubleFree) {
+    xQwtPlot plot;
+    plot.setAutoReplot(false);
+    plot.resize(640, 320);
+    plot.setAxisScale(QwtAxis::XBottom, 0.0, 100.0);
+    plot.setAxisScale(QwtAxis::YLeft, 0.0, 100.0);
+    attachLineCurve(&plot, QwtAxis::YLeft, 10.0, 90.0);
+
+    auto* scaling = new xQwtCurveScaling(&plot, QwtAxis::YLeft);
+    scaling->setModeSwitchVisible(false);
+    scaling->setYBoundHandles(true);
+    plot.show();
+    plot.replot();
+    QApplication::processEvents();
+
+    QPointer<QWidget> handles = findHandleWidget(&plot, QwtAxis::YLeft);
+    ASSERT_NE(handles.data(), nullptr);
+
+    delete scaling;
+    EXPECT_TRUE(handles.isNull());
+    EXPECT_EQ(findHandleWidget(&plot, QwtAxis::YLeft), nullptr);
+
+    plot.resize(720, 360);
+    plot.replot();
+    QApplication::processEvents();
+}

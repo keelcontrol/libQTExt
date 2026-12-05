@@ -107,14 +107,47 @@ class xScaleBoundHandles : public QWidget {
         show();
     }
 
+    ~xScaleBoundHandles() override {
+        if (m_axis) {
+            m_axis->removeEventFilter(this);
+        }
+    }
+
+    // Safely detach and retire this handle widget even when invoked synchronously from inside one
+    // of its own target callbacks (e.g. a yBoundsEdited/yBoundsReset slot destroying the scaler).
+    void retire() {
+        if (m_retired) return;
+        m_retired = true;
+        m_drag = None;
+        m_hover = None;
+        m_moved = false;
+        m_target = {};
+        if (m_axis) {
+            m_axis->removeEventFilter(this);
+            disconnect(m_axis, nullptr, this, nullptr);
+        }
+        QToolTip::hideText();
+        hide();
+        setEnabled(false);
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setParent(nullptr);
+        if (m_inCallback > 0) {
+            deleteLater();
+        } else {
+            delete this;
+        }
+    }
+
   protected:
     bool eventFilter(QObject* watched, QEvent* event) override {
         // 先看事件类型、只比指针: 轴控件析构时也会收到事件
+        if (m_retired || !m_axis) return QWidget::eventFilter(watched, event);
         if (event->type() == QEvent::Resize && watched == m_axis) setGeometry(m_axis->rect());
         return QWidget::eventFilter(watched, event);
     }
 
     void paintEvent(QPaintEvent*) override {
+        if (m_retired || !m_axis) return;
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         p.setPen(Qt::NoPen);
@@ -129,6 +162,7 @@ class xScaleBoundHandles : public QWidget {
     }
 
     void mousePressEvent(QMouseEvent* event) override {
+        if (m_retired || !m_axis) return;
         m_drag = event->button() == Qt::LeftButton ? handleAt(event->position()) : None;
         if (m_drag == None) {
             QWidget::mousePressEvent(event);
@@ -141,11 +175,20 @@ class xScaleBoundHandles : public QWidget {
         m_pressPos = along(event->position());
         m_dragPos = endPos(m_drag);
         m_moved = false;
-        if (m_target.begin) m_target.begin();
+        if (m_target.begin) {
+            QPointer<xScaleBoundHandles> self(this);
+            auto beginFn = m_target.begin;
+            ++m_inCallback;
+            beginFn();
+            if (!self) return;
+            --self->m_inCallback;
+            if (self->m_retired || !self->m_axis) return;
+        }
         update();
     }
 
     void mouseMoveEvent(QMouseEvent* event) override {
+        if (m_retired || !m_axis) return;
         if (m_drag == None) {
             const Handle h = handleAt(event->position());
             if (h != m_hover) {
@@ -163,27 +206,44 @@ class xScaleBoundHandles : public QWidget {
         const double value = draggedValue(m_drag, pos);
         m_dragPos = m_map.transform(value);
         update();
-        applyDrag(m_drag, pos);
+        if (!applyDrag(m_drag, pos)) return;
         QToolTip::showText(event->globalPosition().toPoint(), valueText(value), this);
     }
 
     void mouseReleaseEvent(QMouseEvent* event) override {
+        if (m_retired || !m_axis) return;
         if (m_drag == None) {
             QWidget::mouseReleaseEvent(event);
             return;
         }
-        applyDrag(m_drag, along(event->position()));
+        QPointer<xScaleBoundHandles> self(this);
+        if (!applyDrag(m_drag, along(event->position()))) return;
+        if (!self || self->m_retired) return;
+        const bool moved = m_moved;
         m_drag = None;   // 三角回到轴端
         QToolTip::hideText();
         update();
-        if (m_moved && m_target.end) m_target.end();
+        if (moved && m_target.end) {
+            auto endFn = m_target.end;
+            ++m_inCallback;
+            endFn();
+            if (self) --self->m_inCallback;
+        }
     }
 
     void mouseDoubleClickEvent(QMouseEvent* event) override {
-        if (event->button() == Qt::LeftButton && m_target.reset) m_target.reset();
+        if (m_retired || !m_axis) return;
+        if (event->button() == Qt::LeftButton && m_target.reset) {
+            QPointer<xScaleBoundHandles> self(this);
+            auto resetFn = m_target.reset;
+            ++m_inCallback;
+            resetFn();
+            if (self) --self->m_inCallback;
+        }
     }
 
     void leaveEvent(QEvent* event) override {
+        if (m_retired) return;
         if (m_hover != None) {
             m_hover = None;
             unsetCursor();
@@ -195,11 +255,12 @@ class xScaleBoundHandles : public QWidget {
   private:
     enum Handle { None, Lower, Upper };
 
-    bool vertical() const { return m_axis->scaleDraw()->orientation() == Qt::Vertical; }
+    bool vertical() const { return m_axis && m_axis->scaleDraw()->orientation() == Qt::Vertical; }
     double along(const QPointF& p) const { return vertical() ? p.y() : p.x(); }
 
     // 把手在控件里沿轴的坐标: 轴那一端的位置
     double endPos(Handle h) const {
+        if (!m_axis) return 0.0;
         const QwtInterval iv = m_axis->scaleDraw()->scaleDiv().interval().normalized();
         return m_axis->scaleDraw()->scaleMap().transform(h == Upper ? iv.maxValue() : iv.minValue());
     }
@@ -217,26 +278,35 @@ class xScaleBoundHandles : public QWidget {
         return h == Upper ? std::max(value, m_lower + min_span) : std::min(value, m_upper - min_span);
     }
 
-    // 把拖到 pos 处的界值设上去; 离按下处不到 2 像素算没拖, 不改
-    void applyDrag(Handle h, double pos) {
-        if (std::abs(pos - m_pressPos) < 2.0) return;
+    // 把拖到 pos 处的界值设上去; 离按下处不到 2 像素算没拖, 不改。返回 false 表示回调期间已退役/销毁。
+    bool applyDrag(Handle h, double pos) {
+        if (std::abs(pos - m_pressPos) < 2.0) return true;
         m_moved = true;
+        if (!m_target.set) return true;
         const double value = draggedValue(h, pos);
-        if (h == Upper)
-            m_target.set(m_lower, value);
-        else
-            m_target.set(value, m_upper);
+        const double nextLower = (h == Upper) ? m_lower : value;
+        const double nextUpper = (h == Upper) ? value : m_upper;
+        QPointer<xScaleBoundHandles> self(this);
+        auto setFn = m_target.set;
+        ++m_inCallback;
+        setFn(nextLower, nextUpper);
+        if (!self) return false;
+        --self->m_inCallback;
+        return !self->m_retired && self->m_axis != nullptr;
     }
 
     // 提示文字: 日期轴 (Qwt 毫秒) 显示成日期时间, 其他按数值
     QString valueText(double value) const {
-        if (const auto* date = dynamic_cast<const QwtDateScaleDraw*>(m_axis->scaleDraw()))
-            return date->toDateTime(value).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        if (m_axis) {
+            if (const auto* date = dynamic_cast<const QwtDateScaleDraw*>(m_axis->scaleDraw()))
+                return date->toDateTime(value).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        }
         return QString::number(value, 'g', 6);
     }
 
     // 尖端顶在刻度主干上、指向画布的小三角; t 是沿轴的坐标
     QPolygonF triangle(double t) const {
+        if (!m_axis) return {};
         const QPointF bb = m_axis->scaleDraw()->pos();
         switch (m_axis->alignment()) {
         case QwtScaleDraw::LeftScale:     // 主干在右边, 画布在右
@@ -251,7 +321,7 @@ class xScaleBoundHandles : public QWidget {
         }
     }
 
-    QwtScaleWidget* m_axis;
+    QPointer<QwtScaleWidget> m_axis;
     xBoundHandlesTarget m_target;
     Handle m_drag = None;
     Handle m_hover = None;
@@ -261,6 +331,8 @@ class xScaleBoundHandles : public QWidget {
     double m_pressPos = 0.0;   // 按下时鼠标沿轴的坐标
     double m_dragPos = 0.0;    // 拖着的三角现在画在哪
     bool m_moved = false;      // 这次按下后真的拖动过
+    int m_inCallback = 0;      // 正在执行外部目标回调的嵌套深度
+    bool m_retired = false;    // 已退役 (等待回调退栈后析构)
 };
 
 }  // namespace
@@ -289,48 +361,69 @@ void XAxisOnlyZoomer::setResetTriggers(ResetTriggers triggers, int key) {
 void XAxisOnlyZoomer::resetToFullView() {
     QwtPlot* plt = plot();
     if (!plt) return;
+    QPointer<XAxisOnlyZoomer> self(this);
     // 正拖着框选时 (例如拖到一半按了 Esc / 右键) 先取消这次选择, 否则松开左键时
     // 这个框会按恢复后的刻度再放大一次
     reset();
     // 横轴交回自动范围按全部数据重算, 再以此为缩放起点; 纵轴 (自动 / 固定) 一概不动
     plt->setAxisAutoScale(xAxis(), true);
     setZoomBase(true);
+    if (!self) return;
     emit resetRequested();
 }
 
 void XAxisOnlyZoomer::setXBoundHandles(bool on) {
     if (on == (m_xHandles != nullptr)) return;
     if (!on) {
-        delete m_xHandles.data();
-        m_xHandles = nullptr;
+        if (auto* handles = static_cast<xScaleBoundHandles*>(m_xHandles.data())) {
+            m_xHandles = nullptr;
+            handles->retire();
+        }
         return;
     }
     QwtPlot* plt = plot();
     if (!plt) return;
+    QPointer<XAxisOnlyZoomer> self(this);
     xBoundHandlesTarget target;
-    target.begin = [this]() {
+    target.begin = [self]() {
+        if (!self) return;
         // 同 end(): 打开了恢复全图时, 在缩放起点上开始改动前先把起点更新成当前视图
-        if (m_resetTriggers.toInt() != 0 && zoomRectIndex() == 0) setZoomBase(false);
+        if (self->m_resetTriggers.toInt() != 0 && self->zoomRectIndex() == 0) {
+            self->setZoomBase(false);
+        }
     };
-    target.set = [this](double lower, double upper) {
-        QwtPlot* p = plot();
+    target.set = [self](double lower, double upper) {
+        if (!self) return;
+        QwtPlot* p = self->plot();
         if (!p) return;
-        p->setAxisScale(xAxis(), lower, upper);
+        p->setAxisScale(self->xAxis(), lower, upper);
         p->replot();
     };
-    target.end = [this]() {
+    target.end = [self]() {
+        if (!self) return;
         // 拖完记进缩放记录, 中键 / 减号可退回拖之前的范围
-        QwtPlot* p = plot();
+        QwtPlot* p = self->plot();
         if (!p) return;
-        const QwtInterval iv = p->axisInterval(xAxis()).normalized();
-        QRectF rect = zoomRect();
+        const QwtInterval iv = p->axisInterval(self->xAxis()).normalized();
+        QRectF rect = self->zoomRect();
         rect.setLeft(iv.minValue());
         rect.setRight(iv.maxValue());
-        zoom(rect);
-        emit xAxisZoomed(zoomRect());
+        self->zoom(rect);
+        if (!self) return;
+        emit self->xAxisZoomed(self->zoomRect());
     };
-    target.reset = [this]() { resetToFullView(); };
-    m_xHandles = new xScaleBoundHandles(plt->axisWidget(xAxis()), std::move(target));
+    target.reset = [self]() {
+        if (!self) return;
+        self->resetToFullView();
+    };
+    auto* handles = new xScaleBoundHandles(plt->axisWidget(xAxis()), std::move(target));
+    m_xHandles = handles;
+    QPointer<xScaleBoundHandles> handlePtr(handles);
+    connect(this, &QObject::destroyed, handles, [handlePtr]() {
+        if (handlePtr) {
+            handlePtr->retire();
+        }
+    });
 }
 
 bool XAxisOnlyZoomer::eventFilter(QObject* object, QEvent* event) {
@@ -407,10 +500,12 @@ bool XAxisOnlyZoomer::accept(QPolygon& pa) const {
 
 // Override end to emit our custom signal
 bool XAxisOnlyZoomer::end(bool ok) {
+    QPointer<XAxisOnlyZoomer> self(this);
     // 打开了恢复全图时: 在缩放起点上开始新的放大, 先把起点更新成当前视图。起点是构造时记下的,
     // 那时曲线往往还没画, 不更新的话中键后退 / 加减号会退到 Qwt 的默认范围。
     if (m_resetTriggers.toInt() != 0 && ok && zoomRectIndex() == 0) setZoomBase(false);
     bool result = QwtPlotZoomer::end(ok);
+    if (!self) return result;
     if (ok && result) {
         emit xAxisZoomed(zoomRect());
     }
@@ -563,11 +658,17 @@ xQwtCurveScaling::xQwtCurveScaling(QwtPlot* plot, QwtAxisId yAxis)
     updateOverlay();
 }
 
-// 随 plot 一起销毁 (parent 是 plot), 那时 plot 已析构一半, 不再去恢复曲线和纵轴
-xQwtCurveScaling::~xQwtCurveScaling() = default;
+// 若缩放器先于轴控件销毁，立即撤下并退役纵轴把手（轴先随 plot 销毁时 QPointer m_handles 已置空，不会重复析构）。
+xQwtCurveScaling::~xQwtCurveScaling() {
+    if (auto* handles = static_cast<xScaleBoundHandles*>(m_handles.data())) {
+        m_handles = nullptr;
+        handles->retire();
+    }
+}
 
 void xQwtCurveScaling::setMode(Mode mode) {
     if (mode == m_mode) return;
+    QPointer<xQwtCurveScaling> self(this);
     m_mode = mode;
     // 切换模式即回到该模式的默认纵轴, 手动拖的范围作废
     const bool was_manual = m_manualY;
@@ -589,6 +690,7 @@ void xQwtCurveScaling::setMode(Mode mode) {
     applyAxis();
     updateOverlay();
     m_plot->replot();
+    if (!self) return;
     emit modeChanged(mode);
 }
 
@@ -763,25 +865,32 @@ void xQwtCurveScaling::setYBoundHandles(bool on) {
             double upper = 0.0;
         };
         auto drag = std::make_shared<DragBounds>();
+        QPointer<xQwtCurveScaling> self(this);
         xBoundHandlesTarget target;
         target.begin = [drag]() { drag->valid = false; };
-        target.set = [this, drag](double lower, double upper) {
+        target.set = [self, drag](double lower, double upper) {
+            if (!self) return;
             if (!(std::isfinite(lower) && std::isfinite(upper) && upper > lower)) return;
             drag->valid = true;
             drag->lower = lower;
             drag->upper = upper;
-            setYBounds(lower, upper);
+            self->setYBounds(lower, upper);
         };
-        target.end = [this, drag]() {
-            if (!drag->valid || !m_manualY) return;
+        target.end = [self, drag]() {
+            if (!self || !drag->valid || !self->m_manualY) return;
             drag->valid = false;
-            emit yBoundsEdited(drag->lower, drag->upper);
+            emit self->yBoundsEdited(drag->lower, drag->upper);
         };
-        target.reset = [this]() { resetYBounds(); };
+        target.reset = [self]() {
+            if (!self) return;
+            self->resetYBounds();
+        };
         m_handles = new xScaleBoundHandles(m_plot->axisWidget(m_yAxis), std::move(target));
     } else {
-        delete m_handles.data();
-        m_handles = nullptr;
+        if (auto* handles = static_cast<xScaleBoundHandles*>(m_handles.data())) {
+            m_handles = nullptr;
+            handles->retire();
+        }
     }
 }
 
@@ -793,12 +902,14 @@ void xQwtCurveScaling::setYBounds(double lower, double upper) {
 }
 
 void xQwtCurveScaling::resetYBounds() {
+    QPointer<xQwtCurveScaling> self(this);
     m_manualY = false;
     if (m_mode == Mode::PerCurve)
         m_plot->setAxisScale(m_yAxis, 0.0, 100.0);
     else if (!(m_fitVisible && applyVisibleFit()))
         m_plot->setAxisAutoScale(m_yAxis, true);
     m_plot->replot();
+    if (!self) return;
     emit yBoundsReset();
 }
 
