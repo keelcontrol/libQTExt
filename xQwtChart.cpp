@@ -33,8 +33,142 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <memory>
 
 namespace {
+
+// 临时关闭 QwtPlot::autoReplot()，避免批量的 setAxisScale / setAxisAutoScale / setAxisTitle /
+// itemChanged 等 Qwt setter 在调用方中途触发同步 replot() -> scalesChanged()（进而销毁缩放器或触发二次重绘）。
+class AutoReplotGuard {
+  public:
+    explicit AutoReplotGuard(QwtPlot* plot)
+        : m_plot(plot), m_wasAuto(plot ? plot->autoReplot() : false) {
+        if (m_plot && m_wasAuto) {
+            m_plot->setAutoReplot(false);
+        }
+    }
+    ~AutoReplotGuard() { restore(); }
+
+    void restore() {
+        if (m_restored) return;
+        m_restored = true;
+        if (m_plot && m_wasAuto) {
+            m_plot->setAutoReplot(true);
+        }
+    }
+
+    bool wasAutoReplot() const { return m_wasAuto; }
+
+  private:
+    QPointer<QwtPlot> m_plot;
+    bool m_wasAuto = false;
+    bool m_restored = false;
+};
+
+constexpr const char kQueuedZoomReplotProp[] = "_xQwtZoomerQueuedReplot";
+
+void clearQueuedPlotReplot(QwtPlot* plt) {
+    if (plt && plt->property(kQueuedZoomReplotProp).toBool()) {
+        plt->setProperty(kQueuedZoomReplotProp, false);
+    }
+}
+
+// 当缩放经由未包装的 Qwt 基类公开非虚入口（如 setZoomStack / setZoomBase(QRectF) / moveTo / moveBy）
+// 进入 XAxisOnlyZoomer::rescale() 时，将 replot() 去重排队到事件循环，确保所有非虚 Qwt 基类栈帧
+// 完全退栈后再触发 scalesChanged()，消除基类继续访问 m_data 引发的 UAF（LQ-R4-01）。
+void scheduleDeferredPlotReplot(QwtPlot* plt) {
+    if (!plt) return;
+    if (plt->property(kQueuedZoomReplotProp).toBool()) return;
+    plt->setProperty(kQueuedZoomReplotProp, true);
+    QPointer<QwtPlot> pltGuard(plt);
+    QMetaObject::invokeMethod(
+        plt,
+        [pltGuard]() {
+            if (!pltGuard || !pltGuard->property(kQueuedZoomReplotProp).toBool()) return;
+            pltGuard->setProperty(kQueuedZoomReplotProp, false);
+            pltGuard->replot();
+        },
+        Qt::QueuedConnection);
+}
+
+// 在 XAxisOnlyZoomer 执行 QwtPlotZoomer::zoom() / end() / KeyPress 基类路径期间暂存 rescale() 的
+// replot() 以及待发 xAxisZoomed() 通知，待最外层基类全部退栈后再按严格顺序执行：
+//   (1) 单次同步 plt->replot()（触发 scalesChanged()）；
+//   (2) 检查 QPointer<XAxisOnlyZoomer> 仍存活后才发出 xAxisZoomed()（LQ-R3-01 / LQ-R4-02）。
+class ZoomReplotDeferScope {
+  public:
+    explicit ZoomReplotDeferScope(XAxisOnlyZoomer* zoomer)
+        : m_zoomer(zoomer), m_prev(s_top) {
+        s_top = this;
+    }
+    ~ZoomReplotDeferScope() { flush(); }
+
+    void requestXAxisZoomed() { m_pendingXAxisZoomed = true; }
+
+    bool flush() {
+        if (m_flushed) return !m_zoomer.isNull();
+        m_flushed = true;
+        if (s_top == this) {
+            s_top = m_prev;
+        } else {
+            for (auto* cur = s_top; cur; cur = cur->m_prev) {
+                if (cur->m_prev == this) {
+                    cur->m_prev = m_prev;
+                    break;
+                }
+            }
+        }
+        if (ZoomReplotDeferScope* outer = findActiveFor(m_zoomer.data())) {
+            if (m_pendingPlot) {
+                outer->m_pendingPlot = m_pendingPlot;
+            }
+            if (m_pendingXAxisZoomed) {
+                outer->m_pendingXAxisZoomed = true;
+            }
+            return !m_zoomer.isNull();
+        }
+        if (m_pendingPlot) {
+            QPointer<QwtPlot> plt = m_pendingPlot;
+            m_pendingPlot = nullptr;
+            if (plt) {
+                clearQueuedPlotReplot(plt);
+                plt->replot();
+            }
+        }
+        if (m_pendingXAxisZoomed && m_zoomer) {
+            m_pendingXAxisZoomed = false;
+            emit m_zoomer->xAxisZoomed(m_zoomer->zoomRect());
+        }
+        return !m_zoomer.isNull();
+    }
+
+    static bool deferReplotIfActive(const XAxisOnlyZoomer* zoomer, QwtPlot* plt) {
+        if (!zoomer || !plt) return false;
+        if (ZoomReplotDeferScope* scope = findActiveFor(zoomer)) {
+            scope->m_pendingPlot = plt;
+            return true;
+        }
+        return false;
+    }
+
+  private:
+    static ZoomReplotDeferScope* findActiveFor(const XAxisOnlyZoomer* zoomer) {
+        if (!zoomer) return nullptr;
+        for (auto* cur = s_top; cur; cur = cur->m_prev) {
+            if (cur->m_zoomer.data() == zoomer) {
+                return cur;
+            }
+        }
+        return nullptr;
+    }
+
+    QPointer<XAxisOnlyZoomer> m_zoomer;
+    QPointer<QwtPlot> m_pendingPlot;
+    ZoomReplotDeferScope* m_prev = nullptr;
+    bool m_pendingXAxisZoomed = false;
+    bool m_flushed = false;
+    static inline ZoomReplotDeferScope* s_top = nullptr;
+};
 
 // 按量程画曲线时包在原数据外面的代理: 读点时把 y 换算成量程百分比, 原数据不复制。
 // 持有原数据, 析构时一并删除 (曲线删掉或换数据时随代理一起走)。
@@ -106,14 +240,47 @@ class xScaleBoundHandles : public QWidget {
         show();
     }
 
+    ~xScaleBoundHandles() override {
+        if (m_axis) {
+            m_axis->removeEventFilter(this);
+        }
+    }
+
+    // Safely detach and retire this handle widget even when invoked synchronously from inside one
+    // of its own target callbacks (e.g. a yBoundsEdited/yBoundsReset slot destroying the scaler).
+    void retire() {
+        if (m_retired) return;
+        m_retired = true;
+        m_drag = None;
+        m_hover = None;
+        m_moved = false;
+        m_target = {};
+        if (m_axis) {
+            m_axis->removeEventFilter(this);
+            disconnect(m_axis, nullptr, this, nullptr);
+        }
+        QToolTip::hideText();
+        hide();
+        setEnabled(false);
+        setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        setParent(nullptr);
+        if (m_inCallback > 0) {
+            deleteLater();
+        } else {
+            delete this;
+        }
+    }
+
   protected:
     bool eventFilter(QObject* watched, QEvent* event) override {
         // 先看事件类型、只比指针: 轴控件析构时也会收到事件
+        if (m_retired || !m_axis) return QWidget::eventFilter(watched, event);
         if (event->type() == QEvent::Resize && watched == m_axis) setGeometry(m_axis->rect());
         return QWidget::eventFilter(watched, event);
     }
 
     void paintEvent(QPaintEvent*) override {
+        if (m_retired || !m_axis) return;
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         p.setPen(Qt::NoPen);
@@ -128,6 +295,7 @@ class xScaleBoundHandles : public QWidget {
     }
 
     void mousePressEvent(QMouseEvent* event) override {
+        if (m_retired || !m_axis) return;
         m_drag = event->button() == Qt::LeftButton ? handleAt(event->position()) : None;
         if (m_drag == None) {
             QWidget::mousePressEvent(event);
@@ -140,11 +308,20 @@ class xScaleBoundHandles : public QWidget {
         m_pressPos = along(event->position());
         m_dragPos = endPos(m_drag);
         m_moved = false;
-        if (m_target.begin) m_target.begin();
+        if (m_target.begin) {
+            QPointer<xScaleBoundHandles> self(this);
+            auto beginFn = m_target.begin;
+            ++m_inCallback;
+            beginFn();
+            if (!self) return;
+            --self->m_inCallback;
+            if (self->m_retired || !self->m_axis) return;
+        }
         update();
     }
 
     void mouseMoveEvent(QMouseEvent* event) override {
+        if (m_retired || !m_axis) return;
         if (m_drag == None) {
             const Handle h = handleAt(event->position());
             if (h != m_hover) {
@@ -162,27 +339,44 @@ class xScaleBoundHandles : public QWidget {
         const double value = draggedValue(m_drag, pos);
         m_dragPos = m_map.transform(value);
         update();
-        applyDrag(m_drag, pos);
+        if (!applyDrag(m_drag, pos)) return;
         QToolTip::showText(event->globalPosition().toPoint(), valueText(value), this);
     }
 
     void mouseReleaseEvent(QMouseEvent* event) override {
+        if (m_retired || !m_axis) return;
         if (m_drag == None) {
             QWidget::mouseReleaseEvent(event);
             return;
         }
-        applyDrag(m_drag, along(event->position()));
+        QPointer<xScaleBoundHandles> self(this);
+        if (!applyDrag(m_drag, along(event->position()))) return;
+        if (!self || self->m_retired) return;
+        const bool moved = m_moved;
         m_drag = None;   // 三角回到轴端
         QToolTip::hideText();
         update();
-        if (m_moved && m_target.end) m_target.end();
+        if (moved && m_target.end) {
+            auto endFn = m_target.end;
+            ++m_inCallback;
+            endFn();
+            if (self) --self->m_inCallback;
+        }
     }
 
     void mouseDoubleClickEvent(QMouseEvent* event) override {
-        if (event->button() == Qt::LeftButton && m_target.reset) m_target.reset();
+        if (m_retired || !m_axis) return;
+        if (event->button() == Qt::LeftButton && m_target.reset) {
+            QPointer<xScaleBoundHandles> self(this);
+            auto resetFn = m_target.reset;
+            ++m_inCallback;
+            resetFn();
+            if (self) --self->m_inCallback;
+        }
     }
 
     void leaveEvent(QEvent* event) override {
+        if (m_retired) return;
         if (m_hover != None) {
             m_hover = None;
             unsetCursor();
@@ -194,11 +388,12 @@ class xScaleBoundHandles : public QWidget {
   private:
     enum Handle { None, Lower, Upper };
 
-    bool vertical() const { return m_axis->scaleDraw()->orientation() == Qt::Vertical; }
+    bool vertical() const { return m_axis && m_axis->scaleDraw()->orientation() == Qt::Vertical; }
     double along(const QPointF& p) const { return vertical() ? p.y() : p.x(); }
 
     // 把手在控件里沿轴的坐标: 轴那一端的位置
     double endPos(Handle h) const {
+        if (!m_axis) return 0.0;
         const QwtInterval iv = m_axis->scaleDraw()->scaleDiv().interval().normalized();
         return m_axis->scaleDraw()->scaleMap().transform(h == Upper ? iv.maxValue() : iv.minValue());
     }
@@ -216,26 +411,35 @@ class xScaleBoundHandles : public QWidget {
         return h == Upper ? std::max(value, m_lower + min_span) : std::min(value, m_upper - min_span);
     }
 
-    // 把拖到 pos 处的界值设上去; 离按下处不到 2 像素算没拖, 不改
-    void applyDrag(Handle h, double pos) {
-        if (std::abs(pos - m_pressPos) < 2.0) return;
+    // 把拖到 pos 处的界值设上去; 离按下处不到 2 像素算没拖, 不改。返回 false 表示回调期间已退役/销毁。
+    bool applyDrag(Handle h, double pos) {
+        if (std::abs(pos - m_pressPos) < 2.0) return true;
         m_moved = true;
+        if (!m_target.set) return true;
         const double value = draggedValue(h, pos);
-        if (h == Upper)
-            m_target.set(m_lower, value);
-        else
-            m_target.set(value, m_upper);
+        const double nextLower = (h == Upper) ? m_lower : value;
+        const double nextUpper = (h == Upper) ? value : m_upper;
+        QPointer<xScaleBoundHandles> self(this);
+        auto setFn = m_target.set;
+        ++m_inCallback;
+        setFn(nextLower, nextUpper);
+        if (!self) return false;
+        --self->m_inCallback;
+        return !self->m_retired && self->m_axis != nullptr;
     }
 
     // 提示文字: 日期轴 (Qwt 毫秒) 显示成日期时间, 其他按数值
     QString valueText(double value) const {
-        if (const auto* date = dynamic_cast<const QwtDateScaleDraw*>(m_axis->scaleDraw()))
-            return date->toDateTime(value).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        if (m_axis) {
+            if (const auto* date = dynamic_cast<const QwtDateScaleDraw*>(m_axis->scaleDraw()))
+                return date->toDateTime(value).toString(QStringLiteral("yyyy-MM-dd HH:mm:ss"));
+        }
         return QString::number(value, 'g', 6);
     }
 
     // 尖端顶在刻度主干上、指向画布的小三角; t 是沿轴的坐标
     QPolygonF triangle(double t) const {
+        if (!m_axis) return {};
         const QPointF bb = m_axis->scaleDraw()->pos();
         switch (m_axis->alignment()) {
         case QwtScaleDraw::LeftScale:     // 主干在右边, 画布在右
@@ -250,7 +454,7 @@ class xScaleBoundHandles : public QWidget {
         }
     }
 
-    QwtScaleWidget* m_axis;
+    QPointer<QwtScaleWidget> m_axis;
     xBoundHandlesTarget m_target;
     Handle m_drag = None;
     Handle m_hover = None;
@@ -260,6 +464,8 @@ class xScaleBoundHandles : public QWidget {
     double m_pressPos = 0.0;   // 按下时鼠标沿轴的坐标
     double m_dragPos = 0.0;    // 拖着的三角现在画在哪
     bool m_moved = false;      // 这次按下后真的拖动过
+    int m_inCallback = 0;      // 正在执行外部目标回调的嵌套深度
+    bool m_retired = false;    // 已退役 (等待回调退栈后析构)
 };
 
 }  // namespace
@@ -286,50 +492,87 @@ void XAxisOnlyZoomer::setResetTriggers(ResetTriggers triggers, int key) {
 }
 
 void XAxisOnlyZoomer::resetToFullView() {
-    QwtPlot* plt = plot();
+    QPointer<QwtPlot> plt(plot());
     if (!plt) return;
+    QPointer<XAxisOnlyZoomer> self(this);
     // 正拖着框选时 (例如拖到一半按了 Esc / 右键) 先取消这次选择, 否则松开左键时
     // 这个框会按恢复后的刻度再放大一次
     reset();
-    // 横轴交回自动范围按全部数据重算, 再以此为缩放起点; 纵轴 (自动 / 固定) 一概不动
-    plt->setAxisAutoScale(xAxis(), true);
-    setZoomBase(true);
+    if (!self || !plt) return;
+    {
+        AutoReplotGuard guard(plt);
+        // 横轴交回自动范围按全部数据重算, 再以此为缩放起点; 纵轴 (自动 / 固定) 一概不动。
+        // 先 updateAxes() 再 setZoomBase(false)，避免 QwtPlotZoomer::setZoomBase(true)
+        // 先调用 replot()（触发 scalesChanged 同步销毁本对象）后再访问已释放的 m_data->zoomStack。
+        plt->setAxisAutoScale(xAxis(), true);
+        plt->updateAxes();
+        if (!self || !plt) return;
+        setZoomBase(false);
+        if (!self || !plt) return;
+    }
+    clearQueuedPlotReplot(plt);
+    plt->replot();
+    if (!self) return;
     emit resetRequested();
 }
 
 void XAxisOnlyZoomer::setXBoundHandles(bool on) {
     if (on == (m_xHandles != nullptr)) return;
     if (!on) {
-        delete m_xHandles.data();
-        m_xHandles = nullptr;
+        if (auto* handles = static_cast<xScaleBoundHandles*>(m_xHandles.data())) {
+            m_xHandles = nullptr;
+            handles->retire();
+        }
         return;
     }
     QwtPlot* plt = plot();
     if (!plt) return;
+    QPointer<XAxisOnlyZoomer> self(this);
     xBoundHandlesTarget target;
-    target.begin = [this]() {
+    target.begin = [self]() {
+        if (!self) return;
         // 同 end(): 打开了恢复全图时, 在缩放起点上开始改动前先把起点更新成当前视图
-        if (m_resetTriggers.toInt() != 0 && zoomRectIndex() == 0) setZoomBase(false);
+        if (self->m_resetTriggers.toInt() != 0 && self->zoomRectIndex() == 0) {
+            self->setZoomBase(false);
+        }
     };
-    target.set = [this](double lower, double upper) {
-        QwtPlot* p = plot();
+    target.set = [self](double lower, double upper) {
+        if (!self) return;
+        QPointer<QwtPlot> p(self->plot());
         if (!p) return;
-        p->setAxisScale(xAxis(), lower, upper);
-        p->replot();
+        {
+            AutoReplotGuard guard(p);
+            p->setAxisScale(self->xAxis(), lower, upper);
+        }
+        if (p) {
+            p->replot();
+        }
     };
-    target.end = [this]() {
+    target.end = [self]() {
+        if (!self) return;
         // 拖完记进缩放记录, 中键 / 减号可退回拖之前的范围
-        QwtPlot* p = plot();
+        QwtPlot* p = self->plot();
         if (!p) return;
-        const QwtInterval iv = p->axisInterval(xAxis()).normalized();
-        QRectF rect = zoomRect();
+        const QwtInterval iv = p->axisInterval(self->xAxis()).normalized();
+        QRectF rect = self->zoomRect();
         rect.setLeft(iv.minValue());
         rect.setRight(iv.maxValue());
-        zoom(rect);
-        emit xAxisZoomed(zoomRect());
+        self->zoom(rect);
+        if (!self) return;
+        emit self->xAxisZoomed(self->zoomRect());
     };
-    target.reset = [this]() { resetToFullView(); };
-    m_xHandles = new xScaleBoundHandles(plt->axisWidget(xAxis()), std::move(target));
+    target.reset = [self]() {
+        if (!self) return;
+        self->resetToFullView();
+    };
+    auto* handles = new xScaleBoundHandles(plt->axisWidget(xAxis()), std::move(target));
+    m_xHandles = handles;
+    QPointer<xScaleBoundHandles> handlePtr(handles);
+    connect(this, &QObject::destroyed, handles, [handlePtr]() {
+        if (handlePtr) {
+            handlePtr->retire();
+        }
+    });
 }
 
 bool XAxisOnlyZoomer::eventFilter(QObject* object, QEvent* event) {
@@ -337,6 +580,14 @@ bool XAxisOnlyZoomer::eventFilter(QObject* object, QEvent* event) {
         event->type() == QEvent::KeyPress && static_cast<QKeyEvent*>(event)->key() == m_resetKey) {
         resetToFullView();
         return true;   // 吃掉, 例如 Esc 不再传给外层弹窗把它关掉
+    }
+    if (object == parentWidget() && event && event->type() == QEvent::KeyPress) {
+        // QwtPlotZoomer::widgetKeyPressEvent() 在 zoom(-1/+1/0) 后仍会调用
+        // QwtPlotPicker::widgetKeyPressEvent(ke)，因此延后重绘至基类事件处理退栈。
+        ZoomReplotDeferScope defer(this);
+        const bool handled = QwtPlotZoomer::eventFilter(object, event);
+        defer.flush();
+        return handled;
     }
     return QwtPlotZoomer::eventFilter(object, event);
 }
@@ -404,15 +655,29 @@ bool XAxisOnlyZoomer::accept(QPolygon& pa) const {
     return QwtPlotZoomer::accept(pa);
 }
 
+void XAxisOnlyZoomer::zoom(const QRectF& rect) {
+    ZoomReplotDeferScope defer(this);
+    QwtPlotZoomer::zoom(rect);
+    defer.flush();
+}
+
+void XAxisOnlyZoomer::zoom(int offset) {
+    ZoomReplotDeferScope defer(this);
+    QwtPlotZoomer::zoom(offset);
+    defer.flush();
+}
+
 // Override end to emit our custom signal
 bool XAxisOnlyZoomer::end(bool ok) {
     // 打开了恢复全图时: 在缩放起点上开始新的放大, 先把起点更新成当前视图。起点是构造时记下的,
     // 那时曲线往往还没画, 不更新的话中键后退 / 加减号会退到 Qwt 的默认范围。
     if (m_resetTriggers.toInt() != 0 && ok && zoomRectIndex() == 0) setZoomBase(false);
-    bool result = QwtPlotZoomer::end(ok);
+    ZoomReplotDeferScope defer(this);
+    const bool result = QwtPlotZoomer::end(ok);
     if (ok && result) {
-        emit xAxisZoomed(zoomRect());
+        defer.requestXAxisZoomed();
     }
+    defer.flush();
     return result;
 }
 
@@ -421,12 +686,13 @@ void XAxisOnlyZoomer::rescale() {
     if (m_resyncingZoomStackY)
         return;
 
-    QwtPlot* plt = plot();
+    QPointer<QwtPlot> plt(plot());
     if (!plt)
         return;
+    QPointer<XAxisOnlyZoomer> self(this);
 
-    const QwtScaleDiv& xDiv = plt->axisScaleDiv(xAxis());
-    const QwtScaleDiv& yDiv = plt->axisScaleDiv(yAxis());
+    const QwtScaleDiv xDiv = plt->axisScaleDiv(xAxis());
+    const QwtScaleDiv yDiv = plt->axisScaleDiv(yAxis());
 
     const QRectF rect = zoomRect();
     double x1 = rect.left();
@@ -434,34 +700,46 @@ void XAxisOnlyZoomer::rescale() {
     if (!xDiv.isIncreasing())
         qSwap(x1, x2);
 
-    // Only touch X. Keep the current Y scale (manual limits / auto-Y) intact.
-    if (xDiv.lowerBound() != x1 || xDiv.upperBound() != x2) {
-        const bool doReplot = plt->autoReplot();
-        plt->setAutoReplot(false);
-        plt->setAxisScale(xAxis(), x1, x2);
-        plt->setAutoReplot(doReplot);
-        plt->replot();
+    const bool needReplot = (xDiv.lowerBound() != x1 || xDiv.upperBound() != x2);
+    {
+        AutoReplotGuard guard(plt);
+        // Only touch X. Keep the current Y scale (manual limits / auto-Y) intact.
+        if (needReplot) {
+            plt->setAxisScale(xAxis(), x1, x2);
+            plt->updateAxes();
+            if (!self || !plt)
+                return;
+        }
+
+        // Keep zoomRect()/zoomed(QRectF) Y in sync with the live axis before replot() so a
+        // scalesChanged() subscriber destroying this zoomer never leaves stale stack updates after replot().
+        QStack<QRectF> stack = zoomStack();
+        const int idx = static_cast<int>(zoomRectIndex());
+        if (idx >= 0 && idx < stack.size()) {
+            QRectF entry = stack.at(idx);
+            entry.setLeft(x1);
+            entry.setRight(x2);
+            entry.setTop(yDiv.lowerBound());
+            entry.setBottom(yDiv.upperBound());
+            if (entry != zoomRect()) {
+                stack[idx] = entry;
+                m_resyncingZoomStackY = true;
+                setZoomStack(stack, idx);
+                if (!self)
+                    return;
+                m_resyncingZoomStackY = false;
+            }
+        }
     }
 
-    // Keep zoomRect()/zoomed(QRectF) Y in sync with the live axis so consumers
-    // of the base Qwt signal do not see a construction-time Y range.
-    QStack<QRectF> stack = zoomStack();
-    const int idx = static_cast<int>(zoomRectIndex());
-    if (idx < 0 || idx >= stack.size())
-        return;
-
-    QRectF entry = stack.at(idx);
-    entry.setLeft(x1);
-    entry.setRight(x2);
-    entry.setTop(yDiv.lowerBound());
-    entry.setBottom(yDiv.upperBound());
-    if (entry == zoomRect())
-        return;
-
-    stack[idx] = entry;
-    m_resyncingZoomStackY = true;
-    setZoomStack(stack, idx);
-    m_resyncingZoomStackY = false;
+    if (needReplot && plt) {
+        if (!ZoomReplotDeferScope::deferReplotIfActive(this, plt)) {
+            // Entered via an unwrapped non-virtual QwtPlotZoomer public method (e.g. setZoomStack,
+            // setZoomBase(QRectF), moveTo, moveBy): queue replot() so base frames unwind before
+            // scalesChanged() runs (LQ-R4-01).
+            scheduleDeferredPlotReplot(plt);
+        }
+    }
 }
 
 void XAxisOnlyZoomer::widgetMouseDoubleClickEvent(QMouseEvent* event) {
@@ -487,11 +765,13 @@ XAxisOnlyMagnifier::XAxisOnlyMagnifier(QWidget* canvas) : QwtPlotMagnifier(canva
 }
 
 void XAxisOnlyMagnifier::rescale(double factor) {
-    if (!plot()) return;
+    QPointer<QwtPlot> plt(plot());
+    if (!plt) return;
+    QPointer<XAxisOnlyMagnifier> self(this);
 
     // Get current scale divisions
-    QwtScaleDiv xDiv = plot()->axisScaleDiv(QwtPlot::xBottom);
-    QwtScaleDiv yDiv = plot()->axisScaleDiv(QwtPlot::yLeft);
+    QwtScaleDiv xDiv = plt->axisScaleDiv(QwtPlot::xBottom);
+    QwtScaleDiv yDiv = plt->axisScaleDiv(QwtPlot::yLeft);
 
     // Only rescale X-axis
     double xCenter = (xDiv.upperBound() + xDiv.lowerBound()) / 2.0;
@@ -521,9 +801,13 @@ void XAxisOnlyMagnifier::rescale(double factor) {
     newXUpper = ceil(newXUpper);
 
     // Set new X-axis range while preserving Y-axis range
-    plot()->setAxisScale(QwtPlot::xBottom, newXLower, newXUpper);
-    // plot()->setAxisScale(QwtPlot::yLeft, yDiv.lowerBound(), yDiv.upperBound());
-    plot()->replot();
+    {
+        AutoReplotGuard guard(plt);
+        plt->setAxisScale(QwtPlot::xBottom, newXLower, newXUpper);
+    }
+    if (!plt) return;
+    plt->replot();
+    if (!self) return;
 
     // Emit synchronization signal
     QRectF newRect(newXLower, yDiv.lowerBound(), newXUpper - newXLower,
@@ -562,11 +846,19 @@ xQwtCurveScaling::xQwtCurveScaling(QwtPlot* plot, QwtAxisId yAxis)
     updateOverlay();
 }
 
-// 随 plot 一起销毁 (parent 是 plot), 那时 plot 已析构一半, 不再去恢复曲线和纵轴
-xQwtCurveScaling::~xQwtCurveScaling() = default;
+// 若缩放器先于轴控件销毁，立即撤下并退役纵轴把手（轴先随 plot 销毁时 QPointer m_handles 已置空，不会重复析构）。
+xQwtCurveScaling::~xQwtCurveScaling() {
+    if (auto* handles = static_cast<xScaleBoundHandles*>(m_handles.data())) {
+        m_handles = nullptr;
+        handles->retire();
+    }
+}
 
 void xQwtCurveScaling::setMode(Mode mode) {
     if (mode == m_mode) return;
+    QPointer<xQwtCurveScaling> self(this);
+    QPointer<QwtPlot> plt(m_plot);
+    if (!plt) return;
     m_mode = mode;
     // 切换模式即回到该模式的默认纵轴, 手动拖的范围作废
     const bool was_manual = m_manualY;
@@ -576,32 +868,53 @@ void xQwtCurveScaling::setMode(Mode mode) {
         const QSignalBlocker block_per_curve(m_perCurveButton);
         (mode == Mode::PerCurve ? m_perCurveButton : m_absoluteButton)->setChecked(true);
     }
-    if (mode == Mode::PerCurve) {
-        // 记下切换前的纵轴, 切回绝对值时原样恢复 (手动拖的不算, 按自动记)
-        m_axisTitle = m_plot->axisTitle(m_yAxis);
-        m_axisAutoScale = was_manual || m_plot->axisAutoScale(m_yAxis);
-        m_axisInterval = m_plot->axisInterval(m_yAxis);
-        for (QwtPlotCurve* curve : curves()) applyToCurve(curve);
-    } else {
-        for (QwtPlotCurve* curve : curves()) restoreCurve(curve);
+    {
+        AutoReplotGuard guard(plt);
+        if (mode == Mode::PerCurve) {
+            // 记下切换前的纵轴, 切回绝对值时原样恢复 (手动拖的不算, 按自动记)
+            m_axisTitle = plt->axisTitle(m_yAxis);
+            m_axisAutoScale = was_manual || plt->axisAutoScale(m_yAxis);
+            m_axisInterval = plt->axisInterval(m_yAxis);
+            for (QwtPlotCurve* curve : curves()) applyToCurve(curve);
+        } else {
+            for (QwtPlotCurve* curve : curves()) restoreCurve(curve);
+        }
+        applyAxis();
+        updateOverlay();
     }
-    applyAxis();
-    updateOverlay();
-    m_plot->replot();
+    if (!self || !plt) return;
+    plt->replot();
+    if (!self) return;
     emit modeChanged(mode);
 }
 
 void xQwtCurveScaling::setModeLabels(const QString& absolute, const QString& perCurve) {
-    m_absoluteButton->setText(absolute);
-    m_perCurveButton->setText(perCurve);
-    updateOverlay();
+    QPointer<QwtPlot> plt(m_plot);
+    bool wasAuto = false;
+    {
+        AutoReplotGuard guard(plt);
+        wasAuto = guard.wasAutoReplot();
+        m_absoluteButton->setText(absolute);
+        m_perCurveButton->setText(perCurve);
+        updateOverlay();
+    }
+    if (wasAuto && plt) {
+        plt->replot();
+    }
 }
 
 void xQwtCurveScaling::setModeSwitchVisible(bool on) {
     if (on == m_switchVisible) return;
+    QPointer<xQwtCurveScaling> self(this);
+    QPointer<QwtPlot> plt(m_plot);
+    if (!plt) return;
     m_switchVisible = on;
-    updateOverlay();
-    m_plot->replot();   // 叠加图例的纵向偏移跟着变
+    {
+        AutoReplotGuard guard(plt);
+        updateOverlay();
+    }
+    if (!self || !plt) return;
+    plt->replot();   // 叠加图例的纵向偏移跟着变
 }
 
 void xQwtCurveScaling::setCurveRange(QwtPlotCurve* curve, const xValueRange& range) {
@@ -612,8 +925,19 @@ void xQwtCurveScaling::setCurveRange(QwtPlotCurve* curve, const xValueRange& ran
     }
     m_ranges.insert(curve, range);
     if (m_mode == Mode::PerCurve && curve->plot() == m_plot && curve->yAxis() == m_yAxis) {
-        applyToCurve(curve);
-        scheduleReplot();
+        QPointer<xQwtCurveScaling> self(this);
+        QPointer<QwtPlot> plt(m_plot);
+        bool wasAuto = false;
+        {
+            AutoReplotGuard guard(plt);
+            wasAuto = guard.wasAutoReplot();
+            applyToCurve(curve);
+        }
+        if (wasAuto) {
+            if (plt) plt->replot();
+        } else if (self) {
+            scheduleReplot();
+        }
     }
 }
 
@@ -621,8 +945,19 @@ void xQwtCurveScaling::clearCurveRange(QwtPlotCurve* curve) {
     if (!curve) return;
     m_ranges.remove(curve);
     if (m_mode == Mode::PerCurve && curve->plot() == m_plot && curve->yAxis() == m_yAxis) {
-        applyToCurve(curve);
-        scheduleReplot();
+        QPointer<xQwtCurveScaling> self(this);
+        QPointer<QwtPlot> plt(m_plot);
+        bool wasAuto = false;
+        {
+            AutoReplotGuard guard(plt);
+            wasAuto = guard.wasAutoReplot();
+            applyToCurve(curve);
+        }
+        if (wasAuto) {
+            if (plt) plt->replot();
+        } else if (self) {
+            scheduleReplot();
+        }
     }
 }
 
@@ -639,12 +974,25 @@ double xQwtCurveScaling::toValue(const QwtPlotCurve* curve, double percent) cons
 }
 
 void xQwtCurveScaling::refresh() {
-    if (m_mode == Mode::PerCurve) {
-        for (QwtPlotCurve* curve : curves()) applyToCurve(curve);
+    QPointer<xQwtCurveScaling> self(this);
+    QPointer<QwtPlot> plt(m_plot);
+    bool wasAuto = false;
+    {
+        AutoReplotGuard guard(plt);
+        wasAuto = guard.wasAutoReplot();
+        if (m_mode == Mode::PerCurve) {
+            for (QwtPlotCurve* curve : curves()) applyToCurve(curve);
+        }
+        updateOverlay();
     }
-    updateOverlay();
-    scheduleReplot();
-    scheduleFit();
+    if (wasAuto) {
+        if (plt) plt->replot();
+    } else if (self) {
+        scheduleReplot();
+    }
+    if (self) {
+        scheduleFit();
+    }
 }
 
 void xQwtCurveScaling::setAbsoluteFitVisible(bool on) {
@@ -659,8 +1007,19 @@ void xQwtCurveScaling::setAbsoluteFitVisible(bool on) {
     if (on) {
         scheduleFit();
     } else if (!m_manualY) {   // 手动拖的范围留着, 直到 resetYBounds 或切模式
-        m_plot->setAxisAutoScale(m_yAxis, true);
-        scheduleReplot();
+        QPointer<xQwtCurveScaling> self(this);
+        QPointer<QwtPlot> plt(m_plot);
+        bool wasAuto = false;
+        {
+            AutoReplotGuard guard(plt);
+            wasAuto = guard.wasAutoReplot();
+            if (plt) plt->setAxisAutoScale(m_yAxis, true);
+        }
+        if (wasAuto) {
+            if (plt) plt->replot();
+        } else if (self) {
+            scheduleReplot();
+        }
     }
 }
 
@@ -681,22 +1040,33 @@ void xQwtCurveScaling::positionBox() {
 void xQwtCurveScaling::onItemAttached(QwtPlotItem* item, bool on) {
     // 曲线被删除时是在 QwtPlotItem 的析构函数里摘下的, 那时动态类型已退回 QwtPlotItem,
     // rtti() 不再是 Rtti_PlotCurve: 只清记录, 不碰它 (它的数据连同代理由 QwtPlotCurve 删掉)。
+    QPointer<xQwtCurveScaling> self(this);
+    QPointer<QwtPlot> plt(m_plot);
     const int rtti = item->rtti();
     if (!on) {
-        if (rtti == QwtPlotItem::Rtti_PlotCurve) restoreCurve(static_cast<QwtPlotCurve*>(item));
-        m_ranges.remove(item);
-        m_titles.remove(item);
-        m_legendOffsets.remove(item);
-        updateOverlay();
-        scheduleFit();   // 少了曲线, 可见部分的范围可能变了
+        {
+            AutoReplotGuard guard(plt);
+            if (rtti == QwtPlotItem::Rtti_PlotCurve) restoreCurve(static_cast<QwtPlotCurve*>(item));
+            m_ranges.remove(item);
+            m_titles.remove(item);
+            m_legendOffsets.remove(item);
+            updateOverlay();
+        }
+        if (self) scheduleFit();   // 少了曲线, 可见部分的范围可能变了
         return;
     }
-    if (rtti == QwtPlotItem::Rtti_PlotCurve && m_mode == Mode::PerCurve && item->yAxis() == m_yAxis) {
-        applyToCurve(static_cast<QwtPlotCurve*>(item));
-        scheduleReplot();
+    bool needReplot = false;
+    {
+        AutoReplotGuard guard(plt);
+        if (rtti == QwtPlotItem::Rtti_PlotCurve && m_mode == Mode::PerCurve && item->yAxis() == m_yAxis) {
+            applyToCurve(static_cast<QwtPlotCurve*>(item));
+            needReplot = true;
+        }
+        if (rtti == QwtPlotItem::Rtti_PlotCurve || rtti == QwtPlotItem::Rtti_PlotLegend) updateOverlay();
     }
+    if (!self) return;
+    if (needReplot) scheduleReplot();
     if (rtti == QwtPlotItem::Rtti_PlotCurve) scheduleFit();
-    if (rtti == QwtPlotItem::Rtti_PlotCurve || rtti == QwtPlotItem::Rtti_PlotLegend) updateOverlay();
 }
 
 QList<QwtPlotCurve*> xQwtCurveScaling::curves() const {
@@ -756,30 +1126,77 @@ void xQwtCurveScaling::applyAxis() {
 void xQwtCurveScaling::setYBoundHandles(bool on) {
     if (on == (m_handles != nullptr)) return;
     if (on) {
+        struct DragBounds {
+            bool valid = false;
+            double lower = 0.0;
+            double upper = 0.0;
+        };
+        auto drag = std::make_shared<DragBounds>();
+        QPointer<xQwtCurveScaling> self(this);
         xBoundHandlesTarget target;
-        target.set = [this](double lower, double upper) { setYBounds(lower, upper); };
-        target.reset = [this]() { resetYBounds(); };
+        target.begin = [drag]() { drag->valid = false; };
+        target.set = [self, drag](double lower, double upper) {
+            if (!self) return;
+            if (!(std::isfinite(lower) && std::isfinite(upper) && upper > lower)) return;
+            drag->valid = true;
+            drag->lower = lower;
+            drag->upper = upper;
+            self->setYBounds(lower, upper);
+        };
+        target.end = [self, drag]() {
+            if (!self || !drag->valid || !self->m_manualY) return;
+            drag->valid = false;
+            emit self->yBoundsEdited(drag->lower, drag->upper);
+        };
+        target.reset = [self]() {
+            if (!self) return;
+            self->resetYBounds();
+        };
         m_handles = new xScaleBoundHandles(m_plot->axisWidget(m_yAxis), std::move(target));
     } else {
-        delete m_handles.data();
-        m_handles = nullptr;
+        if (auto* handles = static_cast<xScaleBoundHandles*>(m_handles.data())) {
+            m_handles = nullptr;
+            handles->retire();
+        }
     }
 }
 
 void xQwtCurveScaling::setYBounds(double lower, double upper) {
     if (!(std::isfinite(lower) && std::isfinite(upper) && upper > lower)) return;
+    QPointer<xQwtCurveScaling> self(this);
+    QPointer<QwtPlot> plt(m_plot);
+    if (!plt) return;
     m_manualY = true;
-    m_plot->setAxisScale(m_yAxis, lower, upper);
+    bool wasAuto = false;
+    {
+        AutoReplotGuard guard(plt);
+        wasAuto = guard.wasAutoReplot();
+        plt->setAxisScale(m_yAxis, lower, upper);
+    }
+    if (wasAuto) {
+        if (plt) plt->replot();
+        return;
+    }
+    if (!self) return;
     scheduleReplot();
 }
 
 void xQwtCurveScaling::resetYBounds() {
+    QPointer<xQwtCurveScaling> self(this);
+    QPointer<QwtPlot> plt(m_plot);
+    if (!plt) return;
     m_manualY = false;
-    if (m_mode == Mode::PerCurve)
-        m_plot->setAxisScale(m_yAxis, 0.0, 100.0);
-    else if (!(m_fitVisible && applyVisibleFit()))
-        m_plot->setAxisAutoScale(m_yAxis, true);
-    m_plot->replot();
+    {
+        AutoReplotGuard guard(plt);
+        if (m_mode == Mode::PerCurve)
+            plt->setAxisScale(m_yAxis, 0.0, 100.0);
+        else if (!(m_fitVisible && applyVisibleFit()))
+            plt->setAxisAutoScale(m_yAxis, true);
+    }
+    if (!self || !plt) return;
+    plt->replot();
+    if (!self) return;
+    emit yBoundsReset();
 }
 
 bool xQwtCurveScaling::applyVisibleFit() {
@@ -813,7 +1230,14 @@ void xQwtCurveScaling::scheduleFit() {
     m_fitPending = true;
     QTimer::singleShot(0, this, [this]() {
         m_fitPending = false;
-        if (applyVisibleFit()) m_plot->replot();
+        QPointer<QwtPlot> plt(m_plot);
+        if (!plt) return;
+        bool applied = false;
+        {
+            AutoReplotGuard guard(plt);
+            applied = applyVisibleFit();
+        }
+        if (applied && plt) plt->replot();
     });
 }
 
@@ -844,6 +1268,6 @@ void xQwtCurveScaling::scheduleReplot() {
     m_replotPending = true;
     QTimer::singleShot(0, this, [this]() {
         m_replotPending = false;
-        m_plot->replot();
+        if (m_plot) m_plot->replot();
     });
 }

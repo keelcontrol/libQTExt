@@ -180,6 +180,10 @@ class xQwtCurveScaling : public QObject {
 
   signals:
     void modeChanged(xQwtCurveScaling::Mode mode);
+    // 用户拖动纵轴把手松手后发出最终手动上下限 (程序调 setYBounds() 不发, 避免恢复量程时回路)
+    void yBoundsEdited(double lower, double upper);
+    // 纵轴恢复自动范围 (双击纵轴把手或调 resetYBounds()) 后发出
+    void yBoundsReset();
 
   protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -272,6 +276,12 @@ class XAxisOnlyZoomer : public QwtPlotZoomer {
     // 横轴本来就有负值的图 (例如滞后 -τ…+τ) 打开它, 框到哪就是哪; 跨度不小于 10、端点取整照旧。
     void setAllowNegativeX(bool allow) { m_allowNegativeX = allow; }
     bool allowNegativeX() const { return m_allowNegativeX; }
+
+  public slots:
+    // Defer plot()->replot() until QwtPlotZoomer::zoom() unwinds so a scalesChanged() subscriber
+    // synchronously destroying this zoomer cannot cause UAF inside base QwtPlotZoomer::zoom().
+    void zoom(const QRectF& rect) override;
+    void zoom(int offset) override;
 
   protected:
     // Override to validate zoom rectangle - only allow X-axis changes
