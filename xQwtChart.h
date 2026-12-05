@@ -277,6 +277,12 @@ class XAxisOnlyZoomer : public QwtPlotZoomer {
     void setAllowNegativeX(bool allow) { m_allowNegativeX = allow; }
     bool allowNegativeX() const { return m_allowNegativeX; }
 
+  public slots:
+    // Defer plot()->replot() until QwtPlotZoomer::zoom() unwinds so a scalesChanged() subscriber
+    // synchronously destroying this zoomer cannot cause UAF inside base QwtPlotZoomer::zoom().
+    void zoom(const QRectF& rect) override;
+    void zoom(int offset) override;
+
   protected:
     // Override to validate zoom rectangle - only allow X-axis changes
     bool accept(QPolygon& pa) const override;

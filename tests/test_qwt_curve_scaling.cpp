@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include <QApplication>
+#include <QKeyEvent>
 #include <QMetaObject>
 #include <QMouseEvent>
 #include <QSignalSpy>
@@ -502,6 +503,139 @@ TEST_F(QwtCurveScalingTest, DestroyingXAxisZoomerInsideScalesChangedDuringResetT
             const QwtInterval restoredX = plot.axisInterval(QwtAxis::XBottom).normalized();
             EXPECT_LE(restoredX.minValue(), 0.0 + 1e-6);
             EXPECT_GE(restoredX.maxValue(), 100.0 - 1e-6);
+        }
+    }
+}
+
+TEST_F(QwtCurveScalingTest, DestroyingXAxisZoomerInsideScalesChangedDuringRubberBandAndRectZoomIsSafe) {
+    // Round 3 LQ-R3-01 (Path A): Real rubber-band drag (end() -> zoom(rect)) and programmatic
+    // zoom(QRectF) must unwind base QwtPlotZoomer::zoom() BEFORE emitting scalesChanged() so
+    // synchronously deleting XAxisOnlyZoomer inside scalesChanged() never UAFs Qwt base.
+    for (bool autoReplot : {false, true}) {
+        for (bool viaCanvasDrag : {true, false}) {
+            xQwtPlot plot;
+            plot.setAutoReplot(false);
+            plot.resize(640, 320);
+            plot.setAxisScale(QwtAxis::XBottom, 0.0, 100.0);
+            plot.setAxisScale(QwtAxis::YLeft, 0.0, 100.0);
+            attachLineCurve(&plot, QwtAxis::YLeft, 10.0, 90.0);
+
+            QPointer<XAxisOnlyZoomer> zoomer = new XAxisOnlyZoomer(plot.canvas());
+            zoomer->setXBoundHandles(true);
+            plot.show();
+            plot.replot();
+            zoomer->setZoomBase(false);
+            QApplication::processEvents();
+
+            QPointer<QWidget> xHandles = findHandleWidget(&plot, QwtAxis::XBottom);
+            ASSERT_NE(xHandles.data(), nullptr);
+
+            plot.setAutoReplot(autoReplot);
+
+            int scalesCount = 0;
+            int xAxisZoomedCount = 0;
+            QObject::connect(zoomer, &XAxisOnlyZoomer::xAxisZoomed, &plot,
+                             [&](const QRectF&) { ++xAxisZoomedCount; });
+            QObject::connect(&plot, &xQwtPlot::scalesChanged, &plot, [&]() {
+                ++scalesCount;
+                if (zoomer) {
+                    delete zoomer.data();
+                }
+            });
+
+            if (viaCanvasDrag) {
+                QWidget* canvas = plot.canvas();
+                const QPointF p0(canvas->width() * 0.20, canvas->height() * 0.50);
+                const QPointF p1(canvas->width() * 0.65, canvas->height() * 0.50);
+                sendDrag(canvas, p0, p1, p1);
+            } else {
+                zoomer->zoom(QRectF(20.0, 0.0, 40.0, 100.0));
+            }
+            QApplication::processEvents();
+
+            EXPECT_TRUE(zoomer.isNull());
+            EXPECT_EQ(scalesCount, 1);
+            EXPECT_EQ(xAxisZoomedCount, 0);
+            EXPECT_EQ(plot.autoReplot(), autoReplot);
+            EXPECT_EQ(findHandleWidget(&plot, QwtAxis::XBottom), nullptr);
+            EXPECT_TRUE(xHandles.isNull());
+            const QwtInterval zoomedX = plot.axisInterval(QwtAxis::XBottom).normalized();
+            if (viaCanvasDrag) {
+                EXPECT_GT(zoomedX.minValue(), 5.0);
+                EXPECT_LT(zoomedX.maxValue(), 85.0);
+            } else {
+                EXPECT_NEAR(zoomedX.minValue(), 20.0, 1e-6);
+                EXPECT_NEAR(zoomedX.maxValue(), 60.0, 1e-6);
+            }
+        }
+    }
+}
+
+TEST_F(QwtCurveScalingTest, DestroyingXAxisZoomerInsideScalesChangedDuringStackNavigationIsSafe) {
+    // Round 3 LQ-R3-01 (Path B): Stack navigation via zoom(-1), zoom(+1), and real Key_Minus
+    // (QwtPlotZoomer::widgetKeyPressEvent) must unwind Qwt base BEFORE scalesChanged() fires.
+    enum class NavOp { ZoomBack, ZoomForward, KeyUndo };
+    for (bool autoReplot : {false, true}) {
+        for (NavOp op : {NavOp::ZoomBack, NavOp::ZoomForward, NavOp::KeyUndo}) {
+            xQwtPlot plot;
+            plot.setAutoReplot(false);
+            plot.resize(640, 320);
+            plot.setAxisScale(QwtAxis::XBottom, 0.0, 100.0);
+            plot.setAxisScale(QwtAxis::YLeft, 0.0, 100.0);
+            attachLineCurve(&plot, QwtAxis::YLeft, 10.0, 90.0);
+
+            QPointer<XAxisOnlyZoomer> zoomer = new XAxisOnlyZoomer(plot.canvas());
+            zoomer->setXBoundHandles(true);
+            plot.show();
+            plot.replot();
+            zoomer->setZoomBase(false);
+            QApplication::processEvents();
+
+            // Push two levels onto the zoom stack: [0,100] -> [20,80] -> [30,50].
+            zoomer->zoom(QRectF(20.0, 0.0, 60.0, 100.0));
+            zoomer->zoom(QRectF(30.0, 0.0, 20.0, 100.0));
+            if (op == NavOp::ZoomForward) {
+                zoomer->zoom(-1);  // Step back to [20, 80] so zoom(+1) moves forward to [30, 50].
+            }
+            QApplication::processEvents();
+
+            QPointer<QWidget> xHandles = findHandleWidget(&plot, QwtAxis::XBottom);
+            ASSERT_NE(xHandles.data(), nullptr);
+
+            plot.setAutoReplot(autoReplot);
+
+            int scalesCount = 0;
+            QObject::connect(&plot, &xQwtPlot::scalesChanged, &plot, [&]() {
+                ++scalesCount;
+                if (zoomer) {
+                    delete zoomer.data();
+                }
+            });
+
+            if (op == NavOp::ZoomBack) {
+                zoomer->zoom(-1);
+            } else if (op == NavOp::ZoomForward) {
+                zoomer->zoom(+1);
+            } else {
+                QKeyEvent keyEv(QEvent::KeyPress, Qt::Key_Minus, Qt::NoModifier);
+                QApplication::sendEvent(plot.canvas(), &keyEv);
+            }
+            QApplication::processEvents();
+
+            EXPECT_TRUE(zoomer.isNull());
+            EXPECT_EQ(scalesCount, 1);
+            EXPECT_EQ(plot.autoReplot(), autoReplot);
+            EXPECT_EQ(findHandleWidget(&plot, QwtAxis::XBottom), nullptr);
+            EXPECT_TRUE(xHandles.isNull());
+
+            const QwtInterval navX = plot.axisInterval(QwtAxis::XBottom).normalized();
+            if (op == NavOp::ZoomForward) {
+                EXPECT_NEAR(navX.minValue(), 30.0, 1e-6);
+                EXPECT_NEAR(navX.maxValue(), 50.0, 1e-6);
+            } else {
+                EXPECT_NEAR(navX.minValue(), 20.0, 1e-6);
+                EXPECT_NEAR(navX.maxValue(), 80.0, 1e-6);
+            }
         }
     }
 }
