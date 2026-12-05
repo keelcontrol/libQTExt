@@ -180,6 +180,10 @@ class xQwtCurveScaling : public QObject {
 
   signals:
     void modeChanged(xQwtCurveScaling::Mode mode);
+    // 用户拖动纵轴把手松手后发出最终手动上下限 (程序调 setYBounds() 不发, 避免恢复量程时回路)
+    void yBoundsEdited(double lower, double upper);
+    // 纵轴恢复自动范围 (双击纵轴把手或调 resetYBounds()) 后发出
+    void yBoundsReset();
 
   protected:
     bool eventFilter(QObject* watched, QEvent* event) override;

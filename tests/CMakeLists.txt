@@ -264,6 +264,25 @@ if(MSVC)
 endif()
 add_test(NAME qwt_chart_widget COMMAND test_qwt_chart_widget)
 
+add_executable(test_qwt_curve_scaling
+    test_qwt_curve_scaling.cpp
+    "${LIBQTEXT_DIR}/xQwtChart.cpp"
+    "${LIBQTEXT_DIR}/xQwtChart.h"
+)
+target_compile_definitions(test_qwt_curve_scaling PRIVATE USE_GTEST_MAIN)
+target_include_directories(test_qwt_curve_scaling PRIVATE "${LIBQTEXT_DIR}")
+target_link_libraries(test_qwt_curve_scaling PRIVATE
+    GTest::gtest
+    GTest::gtest_main
+    Qt6::Widgets
+    Qt6::Test
+    libqtext_test_qwt
+)
+if(MSVC)
+    target_compile_options(test_qwt_curve_scaling PRIVATE /utf-8 /wd4996)
+endif()
+add_test(NAME qwt_curve_scaling COMMAND test_qwt_curve_scaling)
+
 add_executable(test_log_view
     test_log_view.cpp
     "${LIBQTEXT_DIR}/xLogView.cpp"

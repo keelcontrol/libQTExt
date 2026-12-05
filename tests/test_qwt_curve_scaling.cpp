@@ -1,0 +1,256 @@
+﻿// ***************************************************************
+//  GTest coverage: xQwtCurveScaling yBoundsEdited / yBoundsReset signals
+// ***************************************************************
+#include "xQwtChart.h"
+
+#include <gtest/gtest.h>
+
+#include <QApplication>
+#include <QMetaObject>
+#include <QMouseEvent>
+#include <QSignalSpy>
+#include <qwt_plot_curve.h>
+#include <qwt_scale_draw.h>
+#include <qwt_scale_map.h>
+#include <qwt_scale_widget.h>
+
+#include <cmath>
+
+namespace {
+
+void ensureApplication() {
+    if (QApplication::instance() != nullptr) {
+        return;
+    }
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    }
+    static int argc = 1;
+    static char arg0[] = "test_qwt_curve_scaling";
+    static char* argv[] = {arg0, nullptr};
+    static QApplication app(argc, argv);
+}
+
+class QwtCurveScalingTest : public ::testing::Test {
+  protected:
+    void SetUp() override { ensureApplication(); }
+};
+
+QWidget* findHandleWidget(QwtPlot* plot, QwtAxisId axis) {
+    QwtScaleWidget* scaleWidget = plot->axisWidget(axis);
+    if (!scaleWidget) return nullptr;
+    const auto children = scaleWidget->findChildren<QWidget*>();
+    return children.isEmpty() ? nullptr : children.first();
+}
+
+void attachLineCurve(QwtPlot* plot, QwtAxisId yAxis, double y0, double y1) {
+    auto* curve = new QwtPlotCurve(QStringLiteral("C"));
+    curve->setYAxis(yAxis);
+    QPolygonF pts;
+    pts << QPointF(0.0, y0) << QPointF(100.0, y1);
+    curve->setSamples(pts);
+    curve->attach(plot);
+}
+
+void sendDrag(QWidget* target, const QPointF& pressPt, const QPointF& movePt,
+              const QPointF& releasePt) {
+    QMouseEvent press(QEvent::MouseButtonPress, pressPt, target->mapToGlobal(pressPt),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent move(QEvent::MouseMove, movePt, target->mapToGlobal(movePt),
+                     Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent release(QEvent::MouseButtonRelease, releasePt, target->mapToGlobal(releasePt),
+                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(target, &press);
+    QApplication::sendEvent(target, &move);
+    QApplication::sendEvent(target, &release);
+}
+
+}  // namespace
+
+TEST_F(QwtCurveScalingTest, ExposesYBoundsEditedAndResetSignals) {
+    const QMetaObject& mo = xQwtCurveScaling::staticMetaObject;
+    EXPECT_GE(mo.indexOfSignal("yBoundsEdited(double,double)"), 0);
+    EXPECT_GE(mo.indexOfSignal("yBoundsReset()"), 0);
+    EXPECT_GE(mo.indexOfSignal("modeChanged(xQwtCurveScaling::Mode)"), 0);
+}
+
+TEST_F(QwtCurveScalingTest, DraggingUpperAndLowerHandlesEmitsExactEditedBoundsOnceOnRelease) {
+    for (bool autoReplot : {false, true}) {
+        xQwtPlot plot;
+        plot.setAutoReplot(autoReplot);
+        plot.resize(640, 320);
+        plot.setAxisScale(QwtAxis::XBottom, 0.0, 100.0);
+        plot.setAxisScale(QwtAxis::YLeft, 0.0, 100.0);
+        attachLineCurve(&plot, QwtAxis::YLeft, 10.0, 90.0);
+
+        xQwtCurveScaling scaling(&plot, QwtAxis::YLeft);
+        scaling.setModeSwitchVisible(false);
+        scaling.setYBoundHandles(true);
+        plot.show();
+        plot.replot();
+        QApplication::processEvents();
+
+        QWidget* handles = findHandleWidget(&plot, QwtAxis::YLeft);
+        ASSERT_NE(handles, nullptr);
+
+        QSignalSpy editedSpy(&scaling, &xQwtCurveScaling::yBoundsEdited);
+        QSignalSpy resetSpy(&scaling, &xQwtCurveScaling::yBoundsReset);
+
+        // 1. Drag upper handle downward by 40 px: emits once on release (not during move).
+        const QwtScaleWidget* leftAxis = plot.axisWidget(QwtAxis::YLeft);
+        const QwtInterval beforeIv = plot.axisInterval(QwtAxis::YLeft).normalized();
+        const double upperY = leftAxis->scaleDraw()->scaleMap().transform(beforeIv.maxValue());
+        const QPointF pStart(handles->width() * 0.5, upperY);
+        const QPointF pMid(handles->width() * 0.5, upperY + 20.0);
+        const QPointF pEnd(handles->width() * 0.5, upperY + 40.0);
+
+        QMouseEvent press(QEvent::MouseButtonPress, pStart, handles->mapToGlobal(pStart),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent move(QEvent::MouseMove, pMid, handles->mapToGlobal(pMid),
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(handles, &press);
+        QApplication::sendEvent(handles, &move);
+        EXPECT_EQ(editedSpy.count(), 0) << "yBoundsEdited must not emit before mouse release";
+
+        QMouseEvent release(QEvent::MouseButtonRelease, pEnd, handles->mapToGlobal(pEnd),
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(handles, &release);
+        ASSERT_EQ(editedSpy.count(), 1);
+        EXPECT_EQ(resetSpy.count(), 0);
+        EXPECT_TRUE(scaling.yBoundsManual());
+
+        const double emittedLower = editedSpy.at(0).at(0).toDouble();
+        const double emittedUpper = editedSpy.at(0).at(1).toDouble();
+        QApplication::processEvents();
+        const QwtInterval settledIv = plot.axisInterval(QwtAxis::YLeft).normalized();
+        EXPECT_NEAR(emittedLower, settledIv.minValue(), 1e-6);
+        EXPECT_NEAR(emittedUpper, settledIv.maxValue(), 1e-6);
+        EXPECT_NEAR(emittedLower, beforeIv.minValue(), 1e-6);
+        EXPECT_LT(emittedUpper, beforeIv.maxValue() - 1.0);
+
+        // 2. Drag lower handle upward by 30 px.
+        editedSpy.clear();
+        const double lowerY = leftAxis->scaleDraw()->scaleMap().transform(settledIv.minValue());
+        const QPointF lStart(handles->width() * 0.5, lowerY);
+        const QPointF lEnd(handles->width() * 0.5, lowerY - 30.0);
+        sendDrag(handles, lStart, lEnd, lEnd);
+        ASSERT_EQ(editedSpy.count(), 1);
+        QApplication::processEvents();
+        const QwtInterval settledIv2 = plot.axisInterval(QwtAxis::YLeft).normalized();
+        EXPECT_NEAR(editedSpy.at(0).at(0).toDouble(), settledIv2.minValue(), 1e-6);
+        EXPECT_NEAR(editedSpy.at(0).at(1).toDouble(), settledIv2.maxValue(), 1e-6);
+        EXPECT_GT(settledIv2.minValue(), settledIv.minValue() + 1.0);
+    }
+}
+
+TEST_F(QwtCurveScalingTest, ClickWithoutDragAndProgrammaticSetDoNotEmitEdited) {
+    xQwtPlot plot;
+    plot.setAutoReplot(false);
+    plot.resize(640, 320);
+    plot.setAxisScale(QwtAxis::XBottom, 0.0, 100.0);
+    plot.setAxisScale(QwtAxis::YLeft, 0.0, 100.0);
+    attachLineCurve(&plot, QwtAxis::YLeft, 10.0, 90.0);
+
+    xQwtCurveScaling scaling(&plot, QwtAxis::YLeft);
+    scaling.setModeSwitchVisible(false);
+    scaling.setYBoundHandles(true);
+    plot.show();
+    plot.replot();
+    QApplication::processEvents();
+
+    QWidget* handles = findHandleWidget(&plot, QwtAxis::YLeft);
+    ASSERT_NE(handles, nullptr);
+
+    QSignalSpy editedSpy(&scaling, &xQwtCurveScaling::yBoundsEdited);
+    QSignalSpy resetSpy(&scaling, &xQwtCurveScaling::yBoundsReset);
+
+    // Click with sub-threshold (< 2 px) move does not edit bounds.
+    const QwtScaleWidget* leftAxis = plot.axisWidget(QwtAxis::YLeft);
+    const double upperY = leftAxis->scaleDraw()->scaleMap().transform(100.0);
+    const QPointF p0(handles->width() * 0.5, upperY);
+    const QPointF pTiny(handles->width() * 0.5, upperY + 1.0);
+    sendDrag(handles, p0, pTiny, pTiny);
+    QApplication::processEvents();
+    EXPECT_EQ(editedSpy.count(), 0);
+    EXPECT_FALSE(scaling.yBoundsManual());
+
+    // Programmatic setYBounds does not emit yBoundsEdited (prevents feedback loop on mode restore).
+    scaling.setYBounds(20.0, 80.0);
+    QApplication::processEvents();
+    EXPECT_TRUE(scaling.yBoundsManual());
+    EXPECT_EQ(editedSpy.count(), 0);
+    EXPECT_EQ(resetSpy.count(), 0);
+
+    // Mode toggling does not emit yBoundsEdited or yBoundsReset.
+    scaling.setMode(xQwtCurveScaling::Mode::PerCurve);
+    scaling.setMode(xQwtCurveScaling::Mode::Absolute);
+    QApplication::processEvents();
+    EXPECT_EQ(editedSpy.count(), 0);
+    EXPECT_EQ(resetSpy.count(), 0);
+}
+
+TEST_F(QwtCurveScalingTest, DoubleClickAndResetYBoundsEmitResetAndRightAxisHandleWorks) {
+    xQwtPlot plot;
+    plot.setAutoReplot(false);
+    plot.resize(640, 320);
+    plot.setAxisVisible(QwtAxis::YRight, true);
+    plot.setAxisScale(QwtAxis::XBottom, 0.0, 100.0);
+    plot.setAxisScale(QwtAxis::YRight, 0.0, 200.0);
+    attachLineCurve(&plot, QwtAxis::YRight, 20.0, 180.0);
+
+    xQwtCurveScaling rightScaling(&plot, QwtAxis::YRight);
+    rightScaling.setModeSwitchVisible(false);
+    rightScaling.setYBoundHandles(true);
+    plot.show();
+    plot.replot();
+    QApplication::processEvents();
+
+    QWidget* handles = findHandleWidget(&plot, QwtAxis::YRight);
+    ASSERT_NE(handles, nullptr);
+
+    QSignalSpy editedSpy(&rightScaling, &xQwtCurveScaling::yBoundsEdited);
+    QSignalSpy resetSpy(&rightScaling, &xQwtCurveScaling::yBoundsReset);
+
+    // Drag right-axis upper handle.
+    const QwtScaleWidget* rightAxis = plot.axisWidget(QwtAxis::YRight);
+    const double upperY = rightAxis->scaleDraw()->scaleMap().transform(200.0);
+    const QPointF p0(handles->width() * 0.5, upperY);
+    const QPointF p1(handles->width() * 0.5, upperY + 35.0);
+    sendDrag(handles, p0, p1, p1);
+    ASSERT_EQ(editedSpy.count(), 1);
+    EXPECT_TRUE(rightScaling.yBoundsManual());
+    QApplication::processEvents();
+
+    // Double-click axis handle -> resets Y bounds & emits yBoundsReset() once.
+    QMouseEvent dbl(QEvent::MouseButtonDblClick, p0, handles->mapToGlobal(p0),
+                    Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(handles, &dbl);
+    QApplication::processEvents();
+    EXPECT_FALSE(rightScaling.yBoundsManual());
+    EXPECT_EQ(resetSpy.count(), 1);
+
+    // Programmatic resetYBounds() also emits yBoundsReset().
+    rightScaling.setYBounds(10.0, 190.0);
+    EXPECT_TRUE(rightScaling.yBoundsManual());
+    rightScaling.resetYBounds();
+    EXPECT_FALSE(rightScaling.yBoundsManual());
+    EXPECT_EQ(resetSpy.count(), 2);
+
+    // If resetYBounds() occurs mid-drag before release, release must NOT emit stale yBoundsEdited.
+    editedSpy.clear();
+    const double upperY2 =
+        rightAxis->scaleDraw()->scaleMap().transform(plot.axisInterval(QwtAxis::YRight).maxValue());
+    const QPointF m0(handles->width() * 0.5, upperY2);
+    const QPointF m1(handles->width() * 0.5, upperY2 + 30.0);
+    QMouseEvent press(QEvent::MouseButtonPress, m0, handles->mapToGlobal(m0),
+                      Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QMouseEvent move(QEvent::MouseMove, m1, handles->mapToGlobal(m1),
+                     Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(handles, &press);
+    QApplication::sendEvent(handles, &move);
+    rightScaling.resetYBounds();
+    QMouseEvent release(QEvent::MouseButtonRelease, m0, handles->mapToGlobal(m0),
+                        Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(handles, &release);
+    EXPECT_EQ(editedSpy.count(), 0);
+}

@@ -33,6 +33,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <memory>
 
 namespace {
 
@@ -756,8 +757,26 @@ void xQwtCurveScaling::applyAxis() {
 void xQwtCurveScaling::setYBoundHandles(bool on) {
     if (on == (m_handles != nullptr)) return;
     if (on) {
+        struct DragBounds {
+            bool valid = false;
+            double lower = 0.0;
+            double upper = 0.0;
+        };
+        auto drag = std::make_shared<DragBounds>();
         xBoundHandlesTarget target;
-        target.set = [this](double lower, double upper) { setYBounds(lower, upper); };
+        target.begin = [drag]() { drag->valid = false; };
+        target.set = [this, drag](double lower, double upper) {
+            if (!(std::isfinite(lower) && std::isfinite(upper) && upper > lower)) return;
+            drag->valid = true;
+            drag->lower = lower;
+            drag->upper = upper;
+            setYBounds(lower, upper);
+        };
+        target.end = [this, drag]() {
+            if (!drag->valid || !m_manualY) return;
+            drag->valid = false;
+            emit yBoundsEdited(drag->lower, drag->upper);
+        };
         target.reset = [this]() { resetYBounds(); };
         m_handles = new xScaleBoundHandles(m_plot->axisWidget(m_yAxis), std::move(target));
     } else {
@@ -780,6 +799,7 @@ void xQwtCurveScaling::resetYBounds() {
     else if (!(m_fitVisible && applyVisibleFit()))
         m_plot->setAxisAutoScale(m_yAxis, true);
     m_plot->replot();
+    emit yBoundsReset();
 }
 
 bool xQwtCurveScaling::applyVisibleFit() {
