@@ -37,6 +37,34 @@
 
 namespace {
 
+// 临时关闭 QwtPlot::autoReplot()，避免批量的 setAxisScale / setAxisAutoScale / setAxisTitle /
+// itemChanged 等 Qwt setter 在调用方中途触发同步 replot() -> scalesChanged()（进而销毁缩放器或触发二次重绘）。
+class AutoReplotGuard {
+  public:
+    explicit AutoReplotGuard(QwtPlot* plot)
+        : m_plot(plot), m_wasAuto(plot ? plot->autoReplot() : false) {
+        if (m_plot && m_wasAuto) {
+            m_plot->setAutoReplot(false);
+        }
+    }
+    ~AutoReplotGuard() { restore(); }
+
+    void restore() {
+        if (m_restored) return;
+        m_restored = true;
+        if (m_plot && m_wasAuto) {
+            m_plot->setAutoReplot(true);
+        }
+    }
+
+    bool wasAutoReplot() const { return m_wasAuto; }
+
+  private:
+    QPointer<QwtPlot> m_plot;
+    bool m_wasAuto = false;
+    bool m_restored = false;
+};
+
 // 按量程画曲线时包在原数据外面的代理: 读点时把 y 换算成量程百分比, 原数据不复制。
 // 持有原数据, 析构时一并删除 (曲线删掉或换数据时随代理一起走)。
 class xScaledSeriesData : public QwtSeriesData<QPointF> {
@@ -359,15 +387,25 @@ void XAxisOnlyZoomer::setResetTriggers(ResetTriggers triggers, int key) {
 }
 
 void XAxisOnlyZoomer::resetToFullView() {
-    QwtPlot* plt = plot();
+    QPointer<QwtPlot> plt(plot());
     if (!plt) return;
     QPointer<XAxisOnlyZoomer> self(this);
     // 正拖着框选时 (例如拖到一半按了 Esc / 右键) 先取消这次选择, 否则松开左键时
     // 这个框会按恢复后的刻度再放大一次
     reset();
-    // 横轴交回自动范围按全部数据重算, 再以此为缩放起点; 纵轴 (自动 / 固定) 一概不动
-    plt->setAxisAutoScale(xAxis(), true);
-    setZoomBase(true);
+    if (!self || !plt) return;
+    {
+        AutoReplotGuard guard(plt);
+        // 横轴交回自动范围按全部数据重算, 再以此为缩放起点; 纵轴 (自动 / 固定) 一概不动。
+        // 先 updateAxes() 再 setZoomBase(false)，避免 QwtPlotZoomer::setZoomBase(true)
+        // 先调用 replot()（触发 scalesChanged 同步销毁本对象）后再访问已释放的 m_data->zoomStack。
+        plt->setAxisAutoScale(xAxis(), true);
+        plt->updateAxes();
+        if (!self || !plt) return;
+        setZoomBase(false);
+        if (!self || !plt) return;
+    }
+    plt->replot();
     if (!self) return;
     emit resetRequested();
 }
@@ -394,10 +432,15 @@ void XAxisOnlyZoomer::setXBoundHandles(bool on) {
     };
     target.set = [self](double lower, double upper) {
         if (!self) return;
-        QwtPlot* p = self->plot();
+        QPointer<QwtPlot> p(self->plot());
         if (!p) return;
-        p->setAxisScale(self->xAxis(), lower, upper);
-        p->replot();
+        {
+            AutoReplotGuard guard(p);
+            p->setAxisScale(self->xAxis(), lower, upper);
+        }
+        if (p) {
+            p->replot();
+        }
     };
     target.end = [self]() {
         if (!self) return;
@@ -517,12 +560,13 @@ void XAxisOnlyZoomer::rescale() {
     if (m_resyncingZoomStackY)
         return;
 
-    QwtPlot* plt = plot();
+    QPointer<QwtPlot> plt(plot());
     if (!plt)
         return;
+    QPointer<XAxisOnlyZoomer> self(this);
 
-    const QwtScaleDiv& xDiv = plt->axisScaleDiv(xAxis());
-    const QwtScaleDiv& yDiv = plt->axisScaleDiv(yAxis());
+    const QwtScaleDiv xDiv = plt->axisScaleDiv(xAxis());
+    const QwtScaleDiv yDiv = plt->axisScaleDiv(yAxis());
 
     const QRectF rect = zoomRect();
     double x1 = rect.left();
@@ -530,34 +574,41 @@ void XAxisOnlyZoomer::rescale() {
     if (!xDiv.isIncreasing())
         qSwap(x1, x2);
 
-    // Only touch X. Keep the current Y scale (manual limits / auto-Y) intact.
-    if (xDiv.lowerBound() != x1 || xDiv.upperBound() != x2) {
-        const bool doReplot = plt->autoReplot();
-        plt->setAutoReplot(false);
-        plt->setAxisScale(xAxis(), x1, x2);
-        plt->setAutoReplot(doReplot);
-        plt->replot();
+    const bool needReplot = (xDiv.lowerBound() != x1 || xDiv.upperBound() != x2);
+    {
+        AutoReplotGuard guard(plt);
+        // Only touch X. Keep the current Y scale (manual limits / auto-Y) intact.
+        if (needReplot) {
+            plt->setAxisScale(xAxis(), x1, x2);
+            plt->updateAxes();
+            if (!self || !plt)
+                return;
+        }
+
+        // Keep zoomRect()/zoomed(QRectF) Y in sync with the live axis before replot() so a
+        // scalesChanged() subscriber destroying this zoomer never leaves stale stack updates after replot().
+        QStack<QRectF> stack = zoomStack();
+        const int idx = static_cast<int>(zoomRectIndex());
+        if (idx >= 0 && idx < stack.size()) {
+            QRectF entry = stack.at(idx);
+            entry.setLeft(x1);
+            entry.setRight(x2);
+            entry.setTop(yDiv.lowerBound());
+            entry.setBottom(yDiv.upperBound());
+            if (entry != zoomRect()) {
+                stack[idx] = entry;
+                m_resyncingZoomStackY = true;
+                setZoomStack(stack, idx);
+                if (!self)
+                    return;
+                m_resyncingZoomStackY = false;
+            }
+        }
     }
 
-    // Keep zoomRect()/zoomed(QRectF) Y in sync with the live axis so consumers
-    // of the base Qwt signal do not see a construction-time Y range.
-    QStack<QRectF> stack = zoomStack();
-    const int idx = static_cast<int>(zoomRectIndex());
-    if (idx < 0 || idx >= stack.size())
-        return;
-
-    QRectF entry = stack.at(idx);
-    entry.setLeft(x1);
-    entry.setRight(x2);
-    entry.setTop(yDiv.lowerBound());
-    entry.setBottom(yDiv.upperBound());
-    if (entry == zoomRect())
-        return;
-
-    stack[idx] = entry;
-    m_resyncingZoomStackY = true;
-    setZoomStack(stack, idx);
-    m_resyncingZoomStackY = false;
+    if (needReplot && plt) {
+        plt->replot();
+    }
 }
 
 void XAxisOnlyZoomer::widgetMouseDoubleClickEvent(QMouseEvent* event) {
@@ -583,11 +634,13 @@ XAxisOnlyMagnifier::XAxisOnlyMagnifier(QWidget* canvas) : QwtPlotMagnifier(canva
 }
 
 void XAxisOnlyMagnifier::rescale(double factor) {
-    if (!plot()) return;
+    QPointer<QwtPlot> plt(plot());
+    if (!plt) return;
+    QPointer<XAxisOnlyMagnifier> self(this);
 
     // Get current scale divisions
-    QwtScaleDiv xDiv = plot()->axisScaleDiv(QwtPlot::xBottom);
-    QwtScaleDiv yDiv = plot()->axisScaleDiv(QwtPlot::yLeft);
+    QwtScaleDiv xDiv = plt->axisScaleDiv(QwtPlot::xBottom);
+    QwtScaleDiv yDiv = plt->axisScaleDiv(QwtPlot::yLeft);
 
     // Only rescale X-axis
     double xCenter = (xDiv.upperBound() + xDiv.lowerBound()) / 2.0;
@@ -617,9 +670,13 @@ void XAxisOnlyMagnifier::rescale(double factor) {
     newXUpper = ceil(newXUpper);
 
     // Set new X-axis range while preserving Y-axis range
-    plot()->setAxisScale(QwtPlot::xBottom, newXLower, newXUpper);
-    // plot()->setAxisScale(QwtPlot::yLeft, yDiv.lowerBound(), yDiv.upperBound());
-    plot()->replot();
+    {
+        AutoReplotGuard guard(plt);
+        plt->setAxisScale(QwtPlot::xBottom, newXLower, newXUpper);
+    }
+    if (!plt) return;
+    plt->replot();
+    if (!self) return;
 
     // Emit synchronization signal
     QRectF newRect(newXLower, yDiv.lowerBound(), newXUpper - newXLower,
@@ -669,6 +726,8 @@ xQwtCurveScaling::~xQwtCurveScaling() {
 void xQwtCurveScaling::setMode(Mode mode) {
     if (mode == m_mode) return;
     QPointer<xQwtCurveScaling> self(this);
+    QPointer<QwtPlot> plt(m_plot);
+    if (!plt) return;
     m_mode = mode;
     // 切换模式即回到该模式的默认纵轴, 手动拖的范围作废
     const bool was_manual = m_manualY;
@@ -678,33 +737,53 @@ void xQwtCurveScaling::setMode(Mode mode) {
         const QSignalBlocker block_per_curve(m_perCurveButton);
         (mode == Mode::PerCurve ? m_perCurveButton : m_absoluteButton)->setChecked(true);
     }
-    if (mode == Mode::PerCurve) {
-        // 记下切换前的纵轴, 切回绝对值时原样恢复 (手动拖的不算, 按自动记)
-        m_axisTitle = m_plot->axisTitle(m_yAxis);
-        m_axisAutoScale = was_manual || m_plot->axisAutoScale(m_yAxis);
-        m_axisInterval = m_plot->axisInterval(m_yAxis);
-        for (QwtPlotCurve* curve : curves()) applyToCurve(curve);
-    } else {
-        for (QwtPlotCurve* curve : curves()) restoreCurve(curve);
+    {
+        AutoReplotGuard guard(plt);
+        if (mode == Mode::PerCurve) {
+            // 记下切换前的纵轴, 切回绝对值时原样恢复 (手动拖的不算, 按自动记)
+            m_axisTitle = plt->axisTitle(m_yAxis);
+            m_axisAutoScale = was_manual || plt->axisAutoScale(m_yAxis);
+            m_axisInterval = plt->axisInterval(m_yAxis);
+            for (QwtPlotCurve* curve : curves()) applyToCurve(curve);
+        } else {
+            for (QwtPlotCurve* curve : curves()) restoreCurve(curve);
+        }
+        applyAxis();
+        updateOverlay();
     }
-    applyAxis();
-    updateOverlay();
-    m_plot->replot();
+    if (!self || !plt) return;
+    plt->replot();
     if (!self) return;
     emit modeChanged(mode);
 }
 
 void xQwtCurveScaling::setModeLabels(const QString& absolute, const QString& perCurve) {
-    m_absoluteButton->setText(absolute);
-    m_perCurveButton->setText(perCurve);
-    updateOverlay();
+    QPointer<QwtPlot> plt(m_plot);
+    bool wasAuto = false;
+    {
+        AutoReplotGuard guard(plt);
+        wasAuto = guard.wasAutoReplot();
+        m_absoluteButton->setText(absolute);
+        m_perCurveButton->setText(perCurve);
+        updateOverlay();
+    }
+    if (wasAuto && plt) {
+        plt->replot();
+    }
 }
 
 void xQwtCurveScaling::setModeSwitchVisible(bool on) {
     if (on == m_switchVisible) return;
+    QPointer<xQwtCurveScaling> self(this);
+    QPointer<QwtPlot> plt(m_plot);
+    if (!plt) return;
     m_switchVisible = on;
-    updateOverlay();
-    m_plot->replot();   // 叠加图例的纵向偏移跟着变
+    {
+        AutoReplotGuard guard(plt);
+        updateOverlay();
+    }
+    if (!self || !plt) return;
+    plt->replot();   // 叠加图例的纵向偏移跟着变
 }
 
 void xQwtCurveScaling::setCurveRange(QwtPlotCurve* curve, const xValueRange& range) {
@@ -715,8 +794,19 @@ void xQwtCurveScaling::setCurveRange(QwtPlotCurve* curve, const xValueRange& ran
     }
     m_ranges.insert(curve, range);
     if (m_mode == Mode::PerCurve && curve->plot() == m_plot && curve->yAxis() == m_yAxis) {
-        applyToCurve(curve);
-        scheduleReplot();
+        QPointer<xQwtCurveScaling> self(this);
+        QPointer<QwtPlot> plt(m_plot);
+        bool wasAuto = false;
+        {
+            AutoReplotGuard guard(plt);
+            wasAuto = guard.wasAutoReplot();
+            applyToCurve(curve);
+        }
+        if (wasAuto) {
+            if (plt) plt->replot();
+        } else if (self) {
+            scheduleReplot();
+        }
     }
 }
 
@@ -724,8 +814,19 @@ void xQwtCurveScaling::clearCurveRange(QwtPlotCurve* curve) {
     if (!curve) return;
     m_ranges.remove(curve);
     if (m_mode == Mode::PerCurve && curve->plot() == m_plot && curve->yAxis() == m_yAxis) {
-        applyToCurve(curve);
-        scheduleReplot();
+        QPointer<xQwtCurveScaling> self(this);
+        QPointer<QwtPlot> plt(m_plot);
+        bool wasAuto = false;
+        {
+            AutoReplotGuard guard(plt);
+            wasAuto = guard.wasAutoReplot();
+            applyToCurve(curve);
+        }
+        if (wasAuto) {
+            if (plt) plt->replot();
+        } else if (self) {
+            scheduleReplot();
+        }
     }
 }
 
@@ -742,12 +843,25 @@ double xQwtCurveScaling::toValue(const QwtPlotCurve* curve, double percent) cons
 }
 
 void xQwtCurveScaling::refresh() {
-    if (m_mode == Mode::PerCurve) {
-        for (QwtPlotCurve* curve : curves()) applyToCurve(curve);
+    QPointer<xQwtCurveScaling> self(this);
+    QPointer<QwtPlot> plt(m_plot);
+    bool wasAuto = false;
+    {
+        AutoReplotGuard guard(plt);
+        wasAuto = guard.wasAutoReplot();
+        if (m_mode == Mode::PerCurve) {
+            for (QwtPlotCurve* curve : curves()) applyToCurve(curve);
+        }
+        updateOverlay();
     }
-    updateOverlay();
-    scheduleReplot();
-    scheduleFit();
+    if (wasAuto) {
+        if (plt) plt->replot();
+    } else if (self) {
+        scheduleReplot();
+    }
+    if (self) {
+        scheduleFit();
+    }
 }
 
 void xQwtCurveScaling::setAbsoluteFitVisible(bool on) {
@@ -762,8 +876,19 @@ void xQwtCurveScaling::setAbsoluteFitVisible(bool on) {
     if (on) {
         scheduleFit();
     } else if (!m_manualY) {   // 手动拖的范围留着, 直到 resetYBounds 或切模式
-        m_plot->setAxisAutoScale(m_yAxis, true);
-        scheduleReplot();
+        QPointer<xQwtCurveScaling> self(this);
+        QPointer<QwtPlot> plt(m_plot);
+        bool wasAuto = false;
+        {
+            AutoReplotGuard guard(plt);
+            wasAuto = guard.wasAutoReplot();
+            if (plt) plt->setAxisAutoScale(m_yAxis, true);
+        }
+        if (wasAuto) {
+            if (plt) plt->replot();
+        } else if (self) {
+            scheduleReplot();
+        }
     }
 }
 
@@ -784,22 +909,33 @@ void xQwtCurveScaling::positionBox() {
 void xQwtCurveScaling::onItemAttached(QwtPlotItem* item, bool on) {
     // 曲线被删除时是在 QwtPlotItem 的析构函数里摘下的, 那时动态类型已退回 QwtPlotItem,
     // rtti() 不再是 Rtti_PlotCurve: 只清记录, 不碰它 (它的数据连同代理由 QwtPlotCurve 删掉)。
+    QPointer<xQwtCurveScaling> self(this);
+    QPointer<QwtPlot> plt(m_plot);
     const int rtti = item->rtti();
     if (!on) {
-        if (rtti == QwtPlotItem::Rtti_PlotCurve) restoreCurve(static_cast<QwtPlotCurve*>(item));
-        m_ranges.remove(item);
-        m_titles.remove(item);
-        m_legendOffsets.remove(item);
-        updateOverlay();
-        scheduleFit();   // 少了曲线, 可见部分的范围可能变了
+        {
+            AutoReplotGuard guard(plt);
+            if (rtti == QwtPlotItem::Rtti_PlotCurve) restoreCurve(static_cast<QwtPlotCurve*>(item));
+            m_ranges.remove(item);
+            m_titles.remove(item);
+            m_legendOffsets.remove(item);
+            updateOverlay();
+        }
+        if (self) scheduleFit();   // 少了曲线, 可见部分的范围可能变了
         return;
     }
-    if (rtti == QwtPlotItem::Rtti_PlotCurve && m_mode == Mode::PerCurve && item->yAxis() == m_yAxis) {
-        applyToCurve(static_cast<QwtPlotCurve*>(item));
-        scheduleReplot();
+    bool needReplot = false;
+    {
+        AutoReplotGuard guard(plt);
+        if (rtti == QwtPlotItem::Rtti_PlotCurve && m_mode == Mode::PerCurve && item->yAxis() == m_yAxis) {
+            applyToCurve(static_cast<QwtPlotCurve*>(item));
+            needReplot = true;
+        }
+        if (rtti == QwtPlotItem::Rtti_PlotCurve || rtti == QwtPlotItem::Rtti_PlotLegend) updateOverlay();
     }
+    if (!self) return;
+    if (needReplot) scheduleReplot();
     if (rtti == QwtPlotItem::Rtti_PlotCurve) scheduleFit();
-    if (rtti == QwtPlotItem::Rtti_PlotCurve || rtti == QwtPlotItem::Rtti_PlotLegend) updateOverlay();
 }
 
 QList<QwtPlotCurve*> xQwtCurveScaling::curves() const {
@@ -896,19 +1032,38 @@ void xQwtCurveScaling::setYBoundHandles(bool on) {
 
 void xQwtCurveScaling::setYBounds(double lower, double upper) {
     if (!(std::isfinite(lower) && std::isfinite(upper) && upper > lower)) return;
+    QPointer<xQwtCurveScaling> self(this);
+    QPointer<QwtPlot> plt(m_plot);
+    if (!plt) return;
     m_manualY = true;
-    m_plot->setAxisScale(m_yAxis, lower, upper);
+    bool wasAuto = false;
+    {
+        AutoReplotGuard guard(plt);
+        wasAuto = guard.wasAutoReplot();
+        plt->setAxisScale(m_yAxis, lower, upper);
+    }
+    if (wasAuto) {
+        if (plt) plt->replot();
+        return;
+    }
+    if (!self) return;
     scheduleReplot();
 }
 
 void xQwtCurveScaling::resetYBounds() {
     QPointer<xQwtCurveScaling> self(this);
+    QPointer<QwtPlot> plt(m_plot);
+    if (!plt) return;
     m_manualY = false;
-    if (m_mode == Mode::PerCurve)
-        m_plot->setAxisScale(m_yAxis, 0.0, 100.0);
-    else if (!(m_fitVisible && applyVisibleFit()))
-        m_plot->setAxisAutoScale(m_yAxis, true);
-    m_plot->replot();
+    {
+        AutoReplotGuard guard(plt);
+        if (m_mode == Mode::PerCurve)
+            plt->setAxisScale(m_yAxis, 0.0, 100.0);
+        else if (!(m_fitVisible && applyVisibleFit()))
+            plt->setAxisAutoScale(m_yAxis, true);
+    }
+    if (!self || !plt) return;
+    plt->replot();
     if (!self) return;
     emit yBoundsReset();
 }
@@ -944,7 +1099,14 @@ void xQwtCurveScaling::scheduleFit() {
     m_fitPending = true;
     QTimer::singleShot(0, this, [this]() {
         m_fitPending = false;
-        if (applyVisibleFit()) m_plot->replot();
+        QPointer<QwtPlot> plt(m_plot);
+        if (!plt) return;
+        bool applied = false;
+        {
+            AutoReplotGuard guard(plt);
+            applied = applyVisibleFit();
+        }
+        if (applied && plt) plt->replot();
     });
 }
 
@@ -975,6 +1137,6 @@ void xQwtCurveScaling::scheduleReplot() {
     m_replotPending = true;
     QTimer::singleShot(0, this, [this]() {
         m_replotPending = false;
-        m_plot->replot();
+        if (m_plot) m_plot->replot();
     });
 }

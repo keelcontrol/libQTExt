@@ -375,3 +375,133 @@ TEST_F(QwtCurveScalingTest, DestroyingScalerDirectlyBeforePlotRetiresHandlesWith
     plot.replot();
     QApplication::processEvents();
 }
+
+TEST_F(QwtCurveScalingTest, AutoReplotDestroyingScalerInsideScalesChangedIsSafe) {
+    // Round 2 LQ-01: With autoReplot == true, destroying xQwtCurveScaling synchronously inside
+    // xQwtPlot::scalesChanged during setMode(), setYBounds(), or resetYBounds() must never crash,
+    // never perform a second replot, and never emit stale signals.
+    enum class EntryPoint { SetModePerCurve, SetYBounds, ResetYBounds };
+    for (EntryPoint ep : {EntryPoint::SetModePerCurve, EntryPoint::SetYBounds, EntryPoint::ResetYBounds}) {
+        xQwtPlot plot;
+        plot.setAutoReplot(false);
+        plot.resize(640, 320);
+        plot.setAxisScale(QwtAxis::XBottom, 0.0, 100.0);
+        plot.setAxisScale(QwtAxis::YLeft, 0.0, 100.0);
+        attachLineCurve(&plot, QwtAxis::YLeft, 10.0, 90.0);
+
+        QPointer<xQwtCurveScaling> scaling = new xQwtCurveScaling(&plot, QwtAxis::YLeft);
+        scaling->setModeSwitchVisible(false);
+        scaling->setYBoundHandles(true);
+        plot.show();
+        plot.replot();
+        QApplication::processEvents();
+
+        if (ep == EntryPoint::ResetYBounds) {
+            scaling->setYBounds(20.0, 80.0);
+            QApplication::processEvents();
+        }
+
+        QPointer<QWidget> handles = findHandleWidget(&plot, QwtAxis::YLeft);
+        ASSERT_NE(handles.data(), nullptr);
+
+        // Enable autoReplot right before invoking the entry point.
+        plot.setAutoReplot(true);
+
+        int scalesCount = 0;
+        int modeCount = 0;
+        int resetCount = 0;
+        QObject::connect(scaling, &xQwtCurveScaling::modeChanged, &plot,
+                         [&](xQwtCurveScaling::Mode) { ++modeCount; });
+        QObject::connect(scaling, &xQwtCurveScaling::yBoundsReset, &plot, [&]() { ++resetCount; });
+        QObject::connect(&plot, &xQwtPlot::scalesChanged, &plot, [&]() {
+            ++scalesCount;
+            if (scaling) {
+                delete scaling.data();
+            }
+        });
+
+        switch (ep) {
+            case EntryPoint::SetModePerCurve:
+                scaling->setMode(xQwtCurveScaling::Mode::PerCurve);
+                break;
+            case EntryPoint::SetYBounds:
+                scaling->setYBounds(15.0, 85.0);
+                break;
+            case EntryPoint::ResetYBounds:
+                scaling->resetYBounds();
+                break;
+        }
+        QApplication::processEvents();
+
+        EXPECT_TRUE(scaling.isNull());
+        EXPECT_EQ(scalesCount, 1) << "Must replot exactly once with no redundant second replot";
+        EXPECT_EQ(modeCount, 0);
+        EXPECT_EQ(resetCount, 0);
+        EXPECT_TRUE(plot.autoReplot()) << "AutoReplotGuard must restore autoReplot state";
+        EXPECT_EQ(findHandleWidget(&plot, QwtAxis::YLeft), nullptr);
+        EXPECT_TRUE(handles.isNull());
+    }
+}
+
+TEST_F(QwtCurveScalingTest, DestroyingXAxisZoomerInsideScalesChangedDuringResetToFullViewIsSafe) {
+    // Round 2 LQ-01: Destroying XAxisOnlyZoomer synchronously inside xQwtPlot::scalesChanged
+    // during resetToFullView() (programmatic & double-click on X handle, with autoReplot off/on)
+    // must never touch freed QwtPlotZoomer m_data->zoomStack or leave dangling X handles.
+    for (bool autoReplot : {false, true}) {
+        for (bool viaDoubleClick : {false, true}) {
+            xQwtPlot plot;
+            plot.setAutoReplot(false);
+            plot.resize(640, 320);
+            plot.setAxisScale(QwtAxis::XBottom, 0.0, 100.0);
+            plot.setAxisScale(QwtAxis::YLeft, 0.0, 100.0);
+            attachLineCurve(&plot, QwtAxis::YLeft, 10.0, 90.0);
+
+            QPointer<XAxisOnlyZoomer> zoomer = new XAxisOnlyZoomer(plot.canvas());
+            zoomer->setXBoundHandles(true);
+            plot.show();
+            plot.replot();
+            QApplication::processEvents();
+
+            // Zoom into a sub-range [20, 60] first so resetToFullView() actually changes X scale.
+            plot.setAxisScale(QwtAxis::XBottom, 20.0, 60.0);
+            plot.replot();
+            QApplication::processEvents();
+
+            QPointer<QWidget> xHandles = findHandleWidget(&plot, QwtAxis::XBottom);
+            ASSERT_NE(xHandles.data(), nullptr);
+
+            plot.setAutoReplot(autoReplot);
+
+            int scalesCount = 0;
+            int resetReqCount = 0;
+            QObject::connect(zoomer, &XAxisOnlyZoomer::resetRequested, &plot,
+                             [&]() { ++resetReqCount; });
+            QObject::connect(&plot, &xQwtPlot::scalesChanged, &plot, [&]() {
+                ++scalesCount;
+                if (zoomer) {
+                    delete zoomer.data();
+                }
+            });
+
+            if (viaDoubleClick) {
+                const QPointF pt(xHandles->width() * 0.5, xHandles->height() * 0.5);
+                QMouseEvent dbl(QEvent::MouseButtonDblClick, pt, xHandles->mapToGlobal(pt),
+                                Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+                QApplication::sendEvent(xHandles, &dbl);
+            } else {
+                zoomer->resetToFullView();
+            }
+            QApplication::processEvents();
+
+            EXPECT_TRUE(zoomer.isNull());
+            EXPECT_EQ(scalesCount, 1);
+            EXPECT_EQ(resetReqCount, 0);
+            EXPECT_EQ(plot.autoReplot(), autoReplot);
+            EXPECT_EQ(findHandleWidget(&plot, QwtAxis::XBottom), nullptr);
+            EXPECT_TRUE(xHandles.isNull());
+            const QwtInterval restoredX = plot.axisInterval(QwtAxis::XBottom).normalized();
+            EXPECT_LE(restoredX.minValue(), 0.0 + 1e-6);
+            EXPECT_GE(restoredX.maxValue(), 100.0 - 1e-6);
+        }
+    }
+}
