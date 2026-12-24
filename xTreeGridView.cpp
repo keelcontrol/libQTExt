@@ -23,8 +23,27 @@ QColor mix(const QColor& a, const QColor& b, double t) {
     return QColor(ch(a.red(), b.red()), ch(a.green(), b.green()), ch(a.blue(), b.blue()));
 }
 
-bool hasNextSibling(const QAbstractItemModel* model, const QModelIndex& index) {
-    return index.row() + 1 < model->rowCount(index.parent());
+// 只看视图里可见的兄弟：被 setRowHidden / QTreeWidgetItem::setHidden 隐藏的行不算，
+// 否则隐藏了末尾兄弟后，前一个兄弟的竖线还会一直画到底。
+bool hasVisibleSiblingAfter(const QTreeView* view, const QModelIndex& index) {
+    const QModelIndex parent = index.parent();
+    const int rows = view->model()->rowCount(parent);
+    for (int r = index.row() + 1; r < rows; ++r) {
+        if (!view->isRowHidden(r, parent)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool hasVisibleSiblingBefore(const QTreeView* view, const QModelIndex& index) {
+    const QModelIndex parent = index.parent();
+    for (int r = index.row() - 1; r >= 0; --r) {
+        if (!view->isRowHidden(r, parent)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -50,9 +69,11 @@ void paintBranches(const QTreeView* view, QPainter* painter, const QRect& rect,
         return;
     }
 
-    // 从顶层到当前行的祖先链（第 0 列）。
+    // 从视图根（rootIndex，setRootIndex 显示子树时不是模型根）下的第一层到当前行的祖先链（第 0 列）。
+    const QModelIndex root = view->rootIndex().isValid() ? view->rootIndex().siblingAtColumn(0)
+                                                         : QModelIndex();
     QList<QModelIndex> chain;
-    for (QModelIndex i = index.siblingAtColumn(0); i.isValid(); i = i.parent()) {
+    for (QModelIndex i = index.siblingAtColumn(0); i.isValid() && i != root; i = i.parent()) {
         chain.prepend(i);
     }
     // 不装饰根时顶层行没有自己的缩进格。
@@ -67,7 +88,10 @@ void paintBranches(const QTreeView* view, QPainter* painter, const QRect& rect,
 
     painter->save();
     painter->setRenderHint(QPainter::Antialiasing, false);
-    const int right = rect.right() + 1;  // 单元格内容的起点
+    // 全部用逻辑像素的 fillRect 画：高 DPI（含 150% 这类小数倍率）下按倍率整块放大，
+    // 不会像 1 物理像素的细笔那样落在逻辑像素中间或缺线。
+    // 从右到左布局时分支区在内容右侧：本行的格贴着 rect 左边，祖先的格依次往右，横线朝左。
+    const bool rtl = view->layoutDirection() == Qt::RightToLeft;
     const int top = rect.top();
     const int bottom = rect.bottom();
     const int cy = rect.top() + rect.height() / 2;
@@ -90,29 +114,35 @@ void paintBranches(const QTreeView* view, QPainter* painter, const QRect& rect,
 
     for (int lv = 0; lv < levels; ++lv) {
         const QModelIndex& node = chain[chain.size() - levels + lv];
-        const int x0 = right - (levels - lv) * indent;
+        // 第 lv 层的格：LTR 从内容起点往左数，RTL 从内容终点往右数。
+        const int steps_from_content = levels - 1 - lv;
+        const int x0 = rtl ? rect.left() + steps_from_content * indent
+                           : rect.right() + 1 - (steps_from_content + 1) * indent;
         const int cx = x0 + indent / 2;
         if (lv < levels - 1) {
-            // 祖先还有后续兄弟：竖线贯穿本行。
-            if (hasNextSibling(model, node)) {
+            // 祖先还有可见的后续兄弟：竖线贯穿本行。
+            if (hasVisibleSiblingAfter(view, node)) {
                 dotV(cx, top, bottom);
             }
             continue;
         }
-        // 本行自己的格：上半段接上一行（整棵树的第一行除外），有后续兄弟时下半段继续向下。
-        const bool first_in_tree = !node.parent().isValid() && node.row() == 0;
-        dotV(cx, first_in_tree ? cy : top, hasNextSibling(model, node) ? bottom : cy);
-        dotH(cx, right - 2, cy);
+        // 本行自己的格：上半段接上一行（视图里第一行除外），有可见的后续兄弟时下半段继续向下。
+        const bool first_in_view = node.parent() == root && !hasVisibleSiblingBefore(view, node);
+        dotV(cx, first_in_view ? cy : top, hasVisibleSiblingAfter(view, node) ? bottom : cy);
+        // 横线从中线伸向内容，离内容留 1 像素。
+        if (rtl) {
+            dotH(rect.left() + 1, cx, cy);
+        } else {
+            dotH(cx, rect.right() - 1, cy);
+        }
         if (model->hasChildren(node)) {
             const int half = kExpanderBoxSize / 2;
             const QRect box(cx - half, cy - half, kExpanderBoxSize, kExpanderBoxSize);
-            painter->fillRect(box, colors.fill);
-            painter->setPen(colors.frame);
-            painter->drawRect(box.adjusted(0, 0, -1, -1));
-            painter->setPen(colors.sign);
-            painter->drawLine(cx - 2, cy, cx + 2, cy);
+            painter->fillRect(box, colors.frame);
+            painter->fillRect(box.adjusted(1, 1, -1, -1), colors.fill);
+            painter->fillRect(cx - 2, cy, 5, 1, colors.sign);
             if (!view->isExpanded(node)) {
-                painter->drawLine(cx, cy - 2, cx, cy + 2);
+                painter->fillRect(cx, cy - 2, 1, 5, colors.sign);
             }
         }
     }
