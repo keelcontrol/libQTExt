@@ -123,8 +123,10 @@
     <ClCompile Include="xQwtChartWidget.cpp" />
     <ClCompile Include="xTreeItem.cpp" />
     <ClCompile Include="xTreeView.cpp" />
+    <ClCompile Include="xTreeGridView.cpp" />
     <ClInclude Include="libqtext_global.h" />
     <QtMoc Include="xTreeView.h" />
+    <QtMoc Include="xTreeGridView.h" />
     <QtMoc Include="xItemDelegate.h" />
     <QtMoc Include="xDockWidget.h" />
     <QtMoc Include="xQwtChart.h" />

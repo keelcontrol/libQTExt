@@ -305,3 +305,23 @@ if(MSVC)
     target_compile_options(test_log_view PRIVATE /utf-8 /wd4996)
 endif()
 add_test(NAME log_view COMMAND test_log_view)
+
+# Tree Grid：[+]/[-] 展开框、点状连接线、选中行线色、QTreeWidget 版共用绘制、展开框点击。
+add_executable(test_tree_grid
+    test_tree_grid.cpp
+    "${LIBQTEXT_DIR}/xTreeGridView.cpp"
+    "${LIBQTEXT_DIR}/xTreeGridView.h"
+    "${LIBQTEXT_DIR}/xTreeView.cpp"
+    "${LIBQTEXT_DIR}/xTreeView.h"
+)
+target_include_directories(test_tree_grid PRIVATE "${LIBQTEXT_DIR}")
+target_link_libraries(test_tree_grid PRIVATE GTest::gtest GTest::gtest_main Qt6::Widgets Qt6::Test)
+if(MSVC)
+    target_compile_options(test_tree_grid PRIVATE /utf-8)
+endif()
+add_test(NAME tree_grid COMMAND test_tree_grid)
+# 高 DPI：分支区按逻辑像素画，150% / 200% 下同一组像素检查也要通过（用例按 devicePixelRatio 取样）。
+add_test(NAME tree_grid_dpi150 COMMAND test_tree_grid)
+set_tests_properties(tree_grid_dpi150 PROPERTIES ENVIRONMENT "QT_SCALE_FACTOR=1.5")
+add_test(NAME tree_grid_dpi200 COMMAND test_tree_grid)
+set_tests_properties(tree_grid_dpi200 PROPERTIES ENVIRONMENT "QT_SCALE_FACTOR=2")
