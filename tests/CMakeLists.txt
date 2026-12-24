@@ -305,3 +305,18 @@ if(MSVC)
     target_compile_options(test_log_view PRIVATE /utf-8 /wd4996)
 endif()
 add_test(NAME log_view COMMAND test_log_view)
+
+# Tree Grid：[+]/[-] 展开框、点状连接线、选中行线色、QTreeWidget 版共用绘制、展开框点击。
+add_executable(test_tree_grid
+    test_tree_grid.cpp
+    "${LIBQTEXT_DIR}/xTreeGridView.cpp"
+    "${LIBQTEXT_DIR}/xTreeGridView.h"
+    "${LIBQTEXT_DIR}/xTreeView.cpp"
+    "${LIBQTEXT_DIR}/xTreeView.h"
+)
+target_include_directories(test_tree_grid PRIVATE "${LIBQTEXT_DIR}")
+target_link_libraries(test_tree_grid PRIVATE GTest::gtest GTest::gtest_main Qt6::Widgets Qt6::Test)
+if(MSVC)
+    target_compile_options(test_tree_grid PRIVATE /utf-8)
+endif()
+add_test(NAME tree_grid COMMAND test_tree_grid)
