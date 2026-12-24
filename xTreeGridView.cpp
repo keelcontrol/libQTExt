@@ -119,6 +119,10 @@ void paintBranches(const QTreeView* view, QPainter* painter, const QRect& rect,
     painter->restore();
 }
 
+bool keepsSelection(const QModelIndex& index) {
+    return index.isValid() && !index.flags().testFlag(Qt::ItemIsSelectable);
+}
+
 }  // namespace xTreeGrid
 
 xTreeGridView::xTreeGridView(QWidget* parent) : xTreeView(parent) {
@@ -133,6 +137,14 @@ void xTreeGridView::drawBranches(QPainter* painter, const QRect& rect,
     xTreeGrid::paintBranches(this, painter, rect, index);
 }
 
+QItemSelectionModel::SelectionFlags xTreeGridView::selectionCommand(const QModelIndex& index,
+                                                                    const QEvent* event) const {
+    if (xTreeGrid::keepsSelection(index)) {
+        return QItemSelectionModel::NoUpdate;
+    }
+    return xTreeView::selectionCommand(index, event);
+}
+
 xTreeGridWidget::xTreeGridWidget(QWidget* parent) : QTreeWidget(parent) {
     setIndentation(18);
     setRootIsDecorated(true);
@@ -143,4 +155,12 @@ xTreeGridWidget::xTreeGridWidget(QWidget* parent) : QTreeWidget(parent) {
 void xTreeGridWidget::drawBranches(QPainter* painter, const QRect& rect,
                                    const QModelIndex& index) const {
     xTreeGrid::paintBranches(this, painter, rect, index);
+}
+
+QItemSelectionModel::SelectionFlags xTreeGridWidget::selectionCommand(const QModelIndex& index,
+                                                                      const QEvent* event) const {
+    if (xTreeGrid::keepsSelection(index)) {
+        return QItemSelectionModel::NoUpdate;
+    }
+    return QTreeWidget::selectionCommand(index, event);
 }

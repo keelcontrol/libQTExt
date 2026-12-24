@@ -16,6 +16,8 @@
 // 两者都重写 drawBranches()，共用 xTreeGrid::paintBranches()：分支区完全自己画，
 // 与当前 QStyle、样式表（含 ::branch 规则）无关，windows11 / Fusion 等样式下外观一致。
 // 点击展开框、键盘左右键展开收起等交互仍由 QTreeView 原生处理。
+// 分组行通常不可选（没有 Qt::ItemIsSelectable）：点击、双击这类行只展开/收起，
+// 不会清掉已选中的行（selectionCommand 返回 NoUpdate）。
 // ***************************************************************
 #include "xTreeView.h"
 
@@ -44,6 +46,9 @@ constexpr int kExpanderBoxSize = 9;
 void paintBranches(const QTreeView* view, QPainter* painter, const QRect& rect,
                    const QModelIndex& index);
 
+/// 不可选的行（分组行）不改变选择；其余交给视图默认逻辑。
+bool keepsSelection(const QModelIndex& index);
+
 }  // namespace xTreeGrid
 
 class xTreeGridView : public xTreeView {
@@ -55,6 +60,8 @@ class xTreeGridView : public xTreeView {
   protected:
     void drawBranches(QPainter* painter, const QRect& rect,
                       const QModelIndex& index) const override;
+    QItemSelectionModel::SelectionFlags selectionCommand(
+        const QModelIndex& index, const QEvent* event = nullptr) const override;
 };
 
 class xTreeGridWidget : public QTreeWidget {
@@ -66,4 +73,6 @@ class xTreeGridWidget : public QTreeWidget {
   protected:
     void drawBranches(QPainter* painter, const QRect& rect,
                       const QModelIndex& index) const override;
+    QItemSelectionModel::SelectionFlags selectionCommand(
+        const QModelIndex& index, const QEvent* event = nullptr) const override;
 };

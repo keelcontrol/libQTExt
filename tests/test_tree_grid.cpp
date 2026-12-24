@@ -10,6 +10,7 @@
 //  5. rootIsDecorated(false) 时顶层行没有自己的格。
 //  6. xTreeGridWidget（QTreeWidget）走同一套绘制。
 //  7. 展开框的点击仍由 QTreeView 处理。
+//  8. 点击不可选的分组行不清掉已有选择。
 #include "xTreeGridView.h"
 
 #include <gtest/gtest.h>
@@ -260,6 +261,34 @@ TEST_F(TreeGrid, ClickingExpanderTogglesNode) {
     EXPECT_TRUE(view_->isExpanded(a));
     QTest::mouseClick(view_->viewport(), Qt::LeftButton, Qt::NoModifier, QPoint(g.cx, g.cy));
     EXPECT_FALSE(view_->isExpanded(a));
+}
+
+TEST_F(TreeGrid, ClickingNonSelectableGroupRowKeepsSelection) {
+    const QModelIndex a = findRow(model_.get(), QStringLiteral("A"));
+    view_->expand(a);
+    model_->itemFromIndex(a)->setFlags(Qt::ItemIsEnabled);  // 分组行：不可选
+    const QModelIndex a1 = findRow(model_.get(), QStringLiteral("A1"));
+    const QModelIndex c = findRow(model_.get(), QStringLiteral("C"));
+    view_->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    view_->setSelectionBehavior(QAbstractItemView::SelectRows);
+    QTest::mouseClick(view_->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      view_->visualRect(a1).center());
+    QTest::mouseClick(view_->viewport(), Qt::LeftButton, Qt::ControlModifier,
+                      view_->visualRect(c).center());
+    ASSERT_EQ(view_->selectionModel()->selectedRows().size(), 2);
+
+    QTest::mouseClick(view_->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      view_->visualRect(a).center());
+    EXPECT_EQ(view_->selectionModel()->selectedRows().size(), 2);
+    QTest::mouseDClick(view_->viewport(), Qt::LeftButton, Qt::NoModifier,
+                       view_->visualRect(a).center());
+    EXPECT_EQ(view_->selectionModel()->selectedRows().size(), 2);
+    EXPECT_FALSE(view_->isExpanded(a)) << "double-click still toggles the group";
+
+    // 可选行照常：普通点击换成只选这一行。
+    QTest::mouseClick(view_->viewport(), Qt::LeftButton, Qt::NoModifier,
+                      view_->visualRect(c).center());
+    EXPECT_EQ(view_->selectionModel()->selectedRows().size(), 1);
 }
 
 TEST(TreeGridWidget, SharesBranchPainting) {
