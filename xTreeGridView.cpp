@@ -129,11 +129,11 @@ void paintBranches(const QTreeView* view, QPainter* painter, const QRect& rect,
         // 本行自己的格：上半段接上一行（视图里第一行除外），有可见的后续兄弟时下半段继续向下。
         const bool first_in_view = node.parent() == root && !hasVisibleSiblingBefore(view, node);
         dotV(cx, first_in_view ? cy : top, hasVisibleSiblingAfter(view, node) ? bottom : cy);
-        // 横线从中线伸向内容，离内容留 1 像素。
+        // 中心列只由竖线取点，避免横线在奇数行补点。靠内容一侧仍留 1 像素。
         if (rtl) {
-            dotH(rect.left() + 1, cx, cy);
+            dotH(rect.left() + 1, cx - 1, cy);
         } else {
-            dotH(cx, rect.right() - 1, cy);
+            dotH(cx + 1, rect.right() - 1, cy);
         }
         if (model->hasChildren(node)) {
             const int half = kExpanderBoxSize / 2;
