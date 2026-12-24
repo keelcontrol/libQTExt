@@ -24,6 +24,7 @@
 #include <QApplication>
 #include <QHeaderView>
 #include <QImage>
+#include <QPainter>
 #include <QScrollBar>
 #include <QStandardItemModel>
 #include <QStyleFactory>
@@ -229,6 +230,41 @@ TEST_F(TreeGrid, ChildLinesRunThroughMiddleRowsAndStopAtLastChild) {
         h += QColor(img.pixel(x, a1.cy)) == line ? 1 : 0;
     }
     EXPECT_GE(h, 3);
+}
+
+// 固定逻辑坐标，交点奇偶不再取决于系统字体和行高。
+TEST_F(TreeGrid, JunctionKeepsVerticalDotPhaseInBothDirections) {
+    view_->setIndentation(18);
+    view_->expand(findRow(model_.get(), QStringLiteral("A")));
+    const qreal dpr = view_->devicePixelRatioF();
+    for (bool rtl : {false, true}) {
+        view_->setLayoutDirection(rtl ? Qt::RightToLeft : Qt::LeftToRight);
+        for (int cx : {36, 37}) {
+            for (int cy : {20, 21}) {
+                for (bool last : {false, true}) {
+                    SCOPED_TRACE(::testing::Message() << rtl << " " << cx << " " << cy << " " << last);
+                    const auto index = findRow(model_.get(), last ? QStringLiteral("A3") : QStringLiteral("A1"));
+                    const QRect rect(cx - (rtl ? 9 : 27), cy - 7, 36, 14);
+                    Shot shot{QImage(qRound(80 * dpr), qRound(48 * dpr), QImage::Format_RGB32), dpr};
+                    shot.img.setDevicePixelRatio(dpr);
+                    shot.img.fill(Qt::white);
+                    QPainter painter(&shot.img);
+                    xTreeGrid::paintBranches(view_.get(), &painter, rect, index);
+                    painter.end();
+
+                    for (int y = rect.top(); y <= rect.bottom(); ++y) {
+                        const bool dot = y % 2 == 0 && (!last || y <= cy);
+                        EXPECT_EQ(QColor(shot.pixel(cx, y)), dot ? lineColor() : QColor(Qt::white)) << y;
+                    }
+                    const int edge = rtl ? rect.left() : rect.right();
+                    for (int x = cx + (rtl ? -1 : 1); rect.contains(x, cy); x += (rtl ? -1 : 1)) {
+                        const bool dot = x != edge && (x + cy) % 2 == 0;
+                        EXPECT_EQ(QColor(shot.pixel(x, cy)), dot ? lineColor() : QColor(Qt::white)) << x;
+                    }
+                }
+            }
+        }
+    }
 }
 
 TEST_F(TreeGrid, AncestorWithoutNextSiblingDrawsNoPassThroughLine) {
